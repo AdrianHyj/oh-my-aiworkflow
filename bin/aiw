@@ -4,7 +4,8 @@
 只用 Python 标准库，兼容 macOS 自带的 Python 3.9。
 
   aiw models                                   打印模型表
-  aiw init <项目>/<工作> --source DIR --dir DIR --branch NAME
+  aiw check <原文件夹>                          查原文件夹的状态，只读
+  aiw start <原文件夹> <工作名> [--as-is]        clone 一份、开新分支、登记
   aiw set <项目>/<工作> [--stage S] [--waiting 原因 | --no-waiting]
   aiw task <项目>/<工作> T1 [--title ..] [--complexity ..] [--reason ..]
                               [--step ..] [--status ..] [--round N]
@@ -524,27 +525,158 @@ def cmd_models(args):
     return EXIT_OK
 
 
-def cmd_init(args):
-    models = load_models()
-    project, work = parse_work_id(args.work)
-    state = State(cache_dir_of(models, args.work))
+def register_work(models, work_id, source, work_dir, branch, base):
+    project, work = parse_work_id(work_id)
+    state = State(cache_dir_of(models, work_id))
     if state.exists():
         raise AiwError("这件需求已经登记过：%s" % state.path)
-    work_dir = Path(args.dir).expanduser().resolve()
+    work_dir = Path(work_dir).expanduser().resolve()
     if not work_dir.is_dir():
         raise AiwError("clone 的目录不存在：%s" % work_dir)
 
     def create(data):
         data.update({
             "version": 1, "project": project, "work": work,
-            "source_dir": str(Path(args.source).expanduser().resolve()),
-            "work_dir": str(work_dir), "branch": args.branch,
+            "source_dir": str(Path(source).expanduser().resolve()),
+            "work_dir": str(work_dir), "branch": branch, "base": base,
             "stage": "讨论", "waiting": None, "overrides": {},
             "tasks": [], "runs": [], "created": now(),
         })
 
     state.update(create, create=True)
+    return state
+
+
+def cmd_init(args):
+    state = register_work(load_models(), args.work, args.source, args.dir, args.branch, args.base)
     print(state.path)
+    return EXIT_OK
+
+
+# ---------- 确认位置：检查原文件夹，clone，开分支 ----------
+
+def git(cwd, *args, timeout=60):
+    """跑一条 git 命令，返回 (退出码, 输出)。"""
+    try:
+        result = subprocess.run(["git", "-C", str(cwd)] + list(args), capture_output=True, timeout=timeout,
+                                text=True, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return 124, "超时"
+    except OSError as exc:
+        return 127, str(exc)
+    return result.returncode, (result.stdout if result.returncode == 0 else result.stderr).strip()
+
+
+def inspect_source(source, base=None, offline=False):
+    """查原文件夹的状态。只读，不改它里面的任何东西。problems 里的每一条都要先问过人。"""
+    source = Path(source).expanduser().resolve()
+    info = {"path": str(source), "project": source.name, "is_git": False, "problems": []}
+    if not source.is_dir():
+        raise AiwError("文件夹不存在：%s" % source)
+    code, top = git(source, "rev-parse", "--show-toplevel")
+    if code != 0:
+        info["problems"].append("这个文件夹没有 git。问人要不要在这里建仓库；不建，这件事就不走工作流")
+        return info
+    if Path(top).resolve() != source:
+        info["problems"].append("这个文件夹在仓库 %s 的里面，不是仓库的根目录。请改用仓库根目录" % top)
+        return info
+    info["is_git"] = True
+    if git(source, "rev-parse", "--verify", "-q", "HEAD")[0] != 0:
+        info["problems"].append("仓库里还没有任何提交，没法从主分支分出新分支")
+        return info
+
+    info["current_branch"] = git(source, "branch", "--show-current")[1] or None
+    info["remote"] = "origin" if git(source, "remote", "get-url", "origin")[0] == 0 else None
+    if not base:
+        code, head = git(source, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
+        candidates = [head.split("/", 1)[1]] if code == 0 and "/" in head else []
+        candidates += ["main", "master"]
+        base = next((b for b in candidates
+                     if git(source, "rev-parse", "--verify", "-q", "refs/heads/" + b)[0] == 0), None)
+    elif git(source, "rev-parse", "--verify", "-q", "refs/heads/" + base)[0] != 0:
+        info["problems"].append("原文件夹里没有分支 %s" % base)
+        base = None
+    info["base"] = base
+    if not base:
+        info["problems"].append("认不出哪个是主分支，请用 --base 指明")
+
+    dirty = [line for line in git(source, "status", "--porcelain")[1].splitlines() if line.strip()]
+    info["uncommitted"] = len(dirty)
+    if dirty:
+        info["problems"].append("原文件夹有 %d 处没提交的改动，它们不会进 clone" % len(dirty))
+
+    # 和远端比主分支。用 ls-remote 只是问一下远端，不会改原文件夹里的任何东西。
+    info["remote_state"] = "no_remote"
+    if info["remote"] and base and not offline:
+        code, out = git(source, "ls-remote", "origin", "refs/heads/" + base, timeout=30)
+        remote_sha = out.split()[0] if code == 0 and out else None
+        local_sha = git(source, "rev-parse", "refs/heads/" + base)[1]
+        if code != 0:
+            info["remote_state"] = "unknown"
+            info["problems"].append("连不上远端，不知道主分支 %s 是不是最新：%s" % (base, out[:200]))
+        elif remote_sha is None:
+            info["remote_state"] = "not_on_remote"
+        elif remote_sha == local_sha:
+            info["remote_state"] = "same"
+        elif git(source, "merge-base", "--is-ancestor", remote_sha, local_sha)[0] == 0:
+            info["remote_state"] = "local_ahead"  # 本地有没推送的提交，clone 会带上，不碍事
+        else:
+            info["remote_state"] = "remote_has_new"
+            info["problems"].append("远端的主分支 %s 有本地没有的提交，本地不是最新的" % base)
+    elif info["remote"] and offline:
+        info["remote_state"] = "not_checked"
+
+    name, email = git(source, "config", "user.name")[1], git(source, "config", "user.email")[1]
+    info["identity"] = bool(name and email)
+    return info
+
+
+def cmd_check(args):
+    print(json.dumps(inspect_source(args.source, args.base, args.offline), ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def cmd_start(args):
+    models = load_models()
+    info = inspect_source(args.source, args.base, args.offline)
+    if not info["is_git"] or not info.get("base"):
+        raise AiwError("开不了工：" + "；".join(info["problems"]))
+    if info["problems"] and not args.as_is:
+        raise AiwError("原文件夹有下面的情况，要先问过人。人说照现在的开始，再加 --as-is 重跑：\n- "
+                       + "\n- ".join(info["problems"]))
+    source, base = Path(info["path"]), info["base"]
+    project = args.project or info["project"]
+    work_id = "%s/%s" % (project, args.work)
+    parse_work_id(work_id)
+    branch = args.branch or "aiw/" + args.work
+    if git(source, "rev-parse", "--verify", "-q", "refs/heads/" + branch)[0] == 0:
+        raise AiwError("原文件夹里已经有分支 %s，换一个工作名或用 --branch 换分支名" % branch)
+    target = settings(models)["work_root"] / project / args.work
+    if target.exists():
+        raise AiwError("目录已经存在：%s" % target)
+    if State(cache_dir_of(models, work_id)).exists():
+        raise AiwError("这件需求已经登记过：%s" % work_id)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    code, out = git(target.parent, "clone", "--quiet", str(source), str(target), timeout=600)
+    if code != 0:
+        raise AiwError("clone 失败：%s" % out)
+    # --no-track：新分支不跟着原文件夹的主分支，免得一句不带参数的 git push 推到主分支上
+    code, out = git(target, "switch", "--quiet", "--no-track", "-c", branch, "origin/" + base)
+    if code != 0:
+        raise AiwError("clone 好了，但开分支失败（%s）。clone 留在 %s" % (out, target))
+    # 本地 clone 不带原仓库自己的设置。把提交身份带过来，指挥才能在 clone 里提交。
+    for key in ("user.name", "user.email"):
+        value = git(source, "config", key)[1]
+        if value:
+            git(target, "config", key, value)
+
+    state = register_work(models, work_id, source, target, branch, base)
+    print(json.dumps({
+        "work": work_id, "work_dir": str(target), "cache_dir": str(state.cache_dir),
+        "project_notes": str(state.cache_dir.parent / "background.md"),
+        "branch": branch, "base": base, "identity": info["identity"],
+    }, ensure_ascii=False, indent=2))
     return EXIT_OK
 
 
@@ -644,6 +776,13 @@ def cmd_run(args):
         raise AiwError("交代给模型的话是空的")
     if "\x00" in prompt:
         raise AiwError("交代给模型的话里有空字符，传不进命令行")
+    if spec.get("instructions"):
+        # 角色说明直接放进交代的话里：agy 和 claude 读不到工作流仓库里的文件
+        try:
+            role_text = (REPO / spec["instructions"]).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise AiwError("读不了角色说明 %s：%s" % (spec["instructions"], exc))
+        prompt = role_text.rstrip() + "\n\n---\n\n# 这一次的具体交代\n\n" + prompt
 
     out = Path(args.out).expanduser().resolve() if args.out else None
     argv, capture_stdout = build_command(spec, prompt, work_dir, cache_dir, out)
@@ -655,9 +794,14 @@ def cmd_run(args):
         label += " 第%d轮" % args.round
 
     def add_run(d):
+        if spec["access"] == "write":
+            for other in d["runs"]:
+                if other["result"] in UNFINISHED and other.get("access") == "write":
+                    raise AiwError("这件需求已经有一个写代码的运行在跑（第 %d 次），等它结束再派，"
+                                   "免得两个模型同时改同一份代码" % other["n"])
         n = len(d["runs"]) + 1
         d["runs"].append({
-            "n": n, "task": args.task, "role": args.role, "label": spec["label"],
+            "n": n, "task": args.task, "role": args.role, "label": spec["label"], "access": spec["access"],
             "tool": spec["tool"], "model": spec["model"], "effort": spec.get("effort"),
             "round": args.round, "result": "starting", "started": None, "ended": None, "exit": None,
             "log": str(log_dir / ("%03d-%s.log" % (n, args.role))),
@@ -1015,11 +1159,28 @@ def build_parser():
 
     sub.add_parser("models", help="打印模型表").set_defaults(func=cmd_models)
 
-    p = sub.add_parser("init", help="登记一件需求，建立它的缓存目录和状态文件")
+    p = sub.add_parser("check", help="查原文件夹的状态：有没有 git、主分支是不是最新、有没有没提交的改动")
+    p.add_argument("source", help="原文件夹")
+    p.add_argument("--base", help="主分支名；不填就自动认")
+    p.add_argument("--offline", action="store_true", help="不联网，不和远端比")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("start", help="开一件需求：从原文件夹 clone 一份，开新分支，登记")
+    p.add_argument("source", help="原文件夹")
+    p.add_argument("work", help="工作名，例如 add-export")
+    p.add_argument("--project", help="项目名；不填就用原文件夹的名字")
+    p.add_argument("--branch", help="新分支名；不填就是 aiw/<工作名>")
+    p.add_argument("--base", help="主分支名；不填就自动认")
+    p.add_argument("--offline", action="store_true", help="不联网，不和远端比")
+    p.add_argument("--as-is", action="store_true", help="人已经同意照原文件夹现在的样子开始")
+    p.set_defaults(func=cmd_start)
+
+    p = sub.add_parser("init", help="登记一件已经 clone 好的需求（一般用 start，不直接用这个）")
     p.add_argument("work", help="<项目名>/<工作名>")
     p.add_argument("--source", required=True, help="原文件夹")
     p.add_argument("--dir", required=True, help="这件需求的 clone 所在目录")
     p.add_argument("--branch", required=True, help="新分支名")
+    p.add_argument("--base", help="从哪个分支分出来的")
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("set", help="改这件需求的阶段，或标记是否在等人")
