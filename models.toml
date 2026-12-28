@@ -1,0 +1,47 @@
+# 模型表：每种工作用哪个工具、哪个型号、哪个推理档。
+# 改这里，处处生效。某件需求临时换模型用 `aiw override`，不改这个文件。
+#
+# 这个文件只用到 TOML 的一小部分：[分节]、字符串、整数、true/false。
+# access = "write"      可以改这件需求的 clone 和缓存目录
+# access = "read-only"  只读
+
+[conductor]
+# 工作流改不了指挥的型号，只在开工时核对；不符就提醒人切换。
+tool = "claude"
+model = "claude-fable-5-2"
+
+[roles.research]
+label = "调研"
+tool = "claude"
+model = "sonnet"
+# 推理档还没定，先不指定，用工具自己的默认值。
+access = "read-only"
+
+[roles.code-complex]
+label = "写代码（复杂）"
+tool = "agy"
+model = "gemini-4-neon-high"
+# agy 的推理档写在型号名里（-high）。
+access = "write"
+
+[roles.code-simple]
+label = "写代码（简单）"
+tool = "codex"
+model = "gpt-6.2-sol"
+effort = "xhigh"
+access = "write"
+
+[roles.review]
+label = "审查"
+tool = "codex"
+model = "gpt-6.3-astra"
+effort = "high"
+access = "read-only"
+
+[settings]
+# 每件需求的 clone 放在 work_root/<项目名>/<工作名>/
+work_root = "~/aiw"
+# 每件需求的缓存放在 cache_root/<项目名>/<工作名>/
+cache_root = "~/.aiworkflow"
+# 一次运行最长多少秒，超时就终止并记为超时。0 表示不限。
+timeout_seconds = 3600
