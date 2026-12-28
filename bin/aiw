@@ -4,7 +4,7 @@
 只用 Python 标准库，兼容 macOS 自带的 Python 3.9。
 
   aiw models                                   打印模型表
-  aiw check <原文件夹>                          查原文件夹的状态，只读
+  aiw check <原文件夹> [--project 项目名]        查原文件夹的状态，只读
   aiw start <原文件夹> <工作名> [--as-is]        clone 一份、开新分支、登记
   aiw set <项目>/<工作> [--stage S] [--waiting 原因 | --no-waiting]
   aiw task <项目>/<工作> T1 [--title ..] [--complexity ..] [--reason ..]
@@ -12,11 +12,21 @@
   aiw override <项目>/<工作> ROLE (--tool T --model M [--effort E] | --clear)
   aiw run <项目>/<工作> --role ROLE (--prompt TEXT | --prompt-file F)
                         [--task T1] [--round N] [--out FILE] [--timeout 秒] [--no-tab]
+  aiw copy-in <项目>/<工作> 路径... [--to 子目录] [--max-mb N] [--force]
+                                               把原文件夹里的样本拷到缓存，给调研的模型读
+  aiw diff <项目>/<工作> [--task T1] [--round N] [--out FILE]
+                                               把 clone 里没提交的改动存成文件
+  aiw test <项目>/<工作> [--task T1] [--round N] 跑 project.toml 里的测试命令，存日志
   aiw close-tabs <项目>/<工作> [--task T1]
   aiw status [<项目>/<工作>] [--all]           打印一次进展
   aiw board [--open] [--interval 秒] [--all]   看板：定时刷新；--open 在 Rex 里开一个分屏来放
 
 `aiw run` 的退出码：0 成功；2 运行失败、超时或被中断；3 疑似额度用完；1 用法或配置错误。
+`aiw test` 的退出码：0 全部通过；2 有命令没通过，或被中断；1 用法或配置错误。
+           测试的输出走标准错误，标准输出只有最后的 JSON 汇总。
+`aiw copy-in` 的退出码：0 要拷的全拷了；2 有没拷的，或一个都没拷；1 用法或配置错误。
+
+每个项目自己的设置（主干分支、测试命令）放在 <缓存根目录>/<项目名>/project.toml，各件需求共用。
 """
 
 import argparse
@@ -24,11 +34,14 @@ import base64
 import collections
 import datetime
 import fcntl
+import fnmatch
 import json
 import os
+import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,7 +57,7 @@ MODELS_FILE = Path(os.environ.get("AIW_MODELS", REPO / "models.toml"))
 EXIT_OK, EXIT_USAGE, EXIT_FAILED, EXIT_QUOTA = 0, 1, 2, 3
 
 # 命令失败时，在模型输出的末尾找这些字样来猜是不是额度用完。只是提示，指挥要自己读日志确认。
-# Codex 和 Claude 额度用完时实际报什么还没实测过。
+# Codex 实测报的是 “You've hit your usage limit ... try again at <时间>”；Claude 报什么还没实测过。
 QUOTA_HINT = re.compile(
     r"usage limit|rate limit|quota|limit reached|limit exceeded|exceeded your"
     r"|out of credits|insufficient|resource.?exhausted|too many requests|\b429\b|额度|限额",
@@ -55,6 +68,15 @@ QUOTA_HINT = re.compile(
 STEP_BY_ROLE = {"code-complex": "写", "code-simple": "写", "review": "审查"}
 
 UNFINISHED = ("starting", "running")
+
+# `aiw copy-in` 默认不拷名字像密钥的文件和目录，比对时不分大小写。
+SECRET_NAMES = (".env", ".env.*", "*.env", ".envrc", ".netrc", ".npmrc", ".pypirc", ".pgpass",
+                "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+                "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keychain*",
+                "*credentials*", "*secret*", "*token*", "*password*", "*cookie*")
+
+# 一个项目的 project.toml 里能写的键
+PROJECT_KEYS = ("base", "test", "test_timeout_seconds")
 
 
 class AiwError(Exception):
@@ -69,41 +91,96 @@ class Terminated(Exception):
 
 _SECTION = re.compile(r"^\[([^\[\]#]+)\]\s*(#.*)?$")
 _STRING = re.compile(r'^"((?:[^"\\]|\\.)*)"\s*(#.*)?$')
+_ARRAY_TOKEN = re.compile(r'\s+|#[^\n]*|"(?:[^"\\\n]|\\.)*"|.')
 _ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
 
 
-def _parse_toml_subset(text):
-    """解析 models.toml 用到的那一小部分 TOML：[a.b] 分节、字符串、整数、true/false、# 注释。"""
+def _unescape(body, where):
+    def one(m):
+        if m.group(1) not in _ESCAPES:
+            raise AiwError("%s：不支持的转义 \\%s" % (where, m.group(1)))
+        return _ESCAPES[m.group(1)]
+
+    return re.sub(r"\\(.)", one, body)
+
+
+def _parse_string_array(text, first_line, source):
+    """解析以 [ 开头的字符串数组，可以跨行、带 # 注释和末尾逗号。返回 (各项, 占了几行)。"""
+    items, need_comma, pos = [], False, 1
+    while pos < len(text):
+        where = "%s 第 %d 行" % (source, first_line + text.count("\n", 0, pos))
+        match = _ARRAY_TOKEN.match(text, pos)
+        token, pos = match.group(), match.end()
+        if token.isspace() or token.startswith("#"):
+            continue
+        if token == "]":
+            rest = text[pos:].split("\n", 1)[0].strip()
+            if rest and not rest.startswith("#"):
+                raise AiwError("%s：数组的 ] 后面有多余的内容" % where)
+            return items, text.count("\n", 0, pos) + 1
+        if token == ",":
+            if not need_comma:
+                raise AiwError("%s：数组里多了一个逗号" % where)
+            need_comma = False
+        elif len(token) > 1:
+            if need_comma:
+                raise AiwError("%s：数组里两项之间少了逗号" % where)
+            items.append(_unescape(token[1:-1], where))
+            need_comma = True
+        elif token == '"':
+            raise AiwError("%s：字符串的引号没有配对" % where)
+        else:
+            raise AiwError("%s：数组里只能放用双引号括起来的字符串" % where)
+    raise AiwError("%s 第 %d 行：数组的 [ 没有配对的 ]" % (source, first_line))
+
+
+def _parse_toml_subset(text, source="models.toml", allowed_keys=None):
+    """解析用到的那一小部分 TOML：[a.b] 分节、字符串、整数、true/false、字符串数组、# 注释。
+
+    给了 allowed_keys 就从严：只能有这些键，不能重复，不能分节。
+    """
     data = {}
     table = data
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index].strip()
+        index += 1
         if not line or line.startswith("#"):
             continue
-        where = "models.toml 第 %d 行" % lineno
+        where = "%s 第 %d 行" % (source, index)
         if line.startswith("["):
+            if allowed_keys is not None:
+                raise AiwError("%s：这个文件不分节，只能写这几个键：%s" % (where, "、".join(allowed_keys)))
             match = _SECTION.match(line)
             if not match:
                 raise AiwError("%s：分节要写成 [名字] 或 [a.b]" % where)
             table = data
             for part in match.group(1).split("."):
                 table = table.setdefault(part.strip(), {})
+                if not isinstance(table, dict):
+                    raise AiwError("%s：%s 已经是一个键，不能再当分节名" % (where, part.strip()))
             continue
         key, sep, value = line.partition("=")
         if not sep:
             raise AiwError("%s：不是 `键 = 值`" % where)
         key, value = key.strip(), value.strip()
+        if allowed_keys is not None:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+                raise AiwError("%s：键名只能用字母、数字、_ 和 -，不加引号，收到的是 %s" % (where, key or "空的"))
+            if key not in allowed_keys:
+                raise AiwError("%s：不认识的键 %s，只能写这几个：%s" % (where, key, "、".join(allowed_keys)))
+            if key in table:
+                raise AiwError("%s：%s 写了两遍" % (where, key))
         if value.startswith('"'):
             match = _STRING.match(value)
             if not match:
                 raise AiwError("%s：字符串的引号没有配对" % where)
-
-            def unescape(m):
-                if m.group(1) not in _ESCAPES:
-                    raise AiwError("%s：不支持的转义 \\%s" % (where, m.group(1)))
-                return _ESCAPES[m.group(1)]
-
-            table[key] = re.sub(r"\\(.)", unescape, match.group(1))
+            table[key] = _unescape(match.group(1), where)
+            continue
+        if value.startswith("["):
+            table[key], used = _parse_string_array("\n".join([value] + lines[index:]), index, source)
+            index += used - 1
             continue
         value = value.split("#", 1)[0].strip()
         if value in ("true", "false"):
@@ -137,6 +214,68 @@ def settings(models):
         "cache_root": Path(os.path.expanduser(s.get("cache_root", "~/.aiworkflow"))),
         "timeout_seconds": int(s.get("timeout_seconds", 3600)),
     }
+
+
+def project_file_of(models, project):
+    return settings(models)["cache_root"] / project / "project.toml"
+
+
+def read_project_file(path):
+    """读一个项目的 project.toml。没有这个文件就当什么都没写。
+
+    不用 tomllib：各个 Python 版本认的写法和报的错要一样。
+    """
+    try:
+        text = path.read_text(encoding="utf-8-sig")  # 有的编辑器会在开头加 BOM
+    except FileNotFoundError:
+        return {}
+    except UnicodeDecodeError:
+        raise AiwError("读不了项目设置 %s：不是 UTF-8 编码" % path)
+    except OSError as exc:
+        raise AiwError("读不了项目设置 %s：%s" % (path, exc))
+    data = _parse_toml_subset(text, str(path), PROJECT_KEYS)
+    if "base" in data and not (isinstance(data["base"], str) and data["base"]):
+        raise AiwError('%s：base 要写成分支名，例如 base = "develop"' % path)
+    if not isinstance(data.get("test", []), list) or not all(c.strip() for c in data.get("test", [])):
+        raise AiwError('%s：test 要写成一组不为空的命令，例如 test = ["make test"]' % path)
+    limit = data.get("test_timeout_seconds", 1)
+    if type(limit) is not int or limit < 1:
+        raise AiwError("%s：test_timeout_seconds 要写成大于 0 的整数" % path)
+    return data
+
+
+def record_base(path, base):
+    """在 project.toml 末尾加一行 base，原有的内容一个字不动。返回有没有写。
+
+    clone 要花时间，这期间文件可能被改过，所以重新读一遍，已经有 base 就不写。
+    """
+    if "base" in read_project_file(path):
+        return False
+    path = Path(os.path.realpath(str(path)))  # 它是符号链接时，换掉的是它指向的文件，不是链接
+    old = path.read_bytes() if path.exists() else b""
+    if old and not old.endswith((b"\n", b"\r")):
+        old += b"\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(tmp):
+        tmp.write_bytes(old + ("base = %s\n" % json.dumps(base, ensure_ascii=False)).encode("utf-8"))
+        if path.exists():
+            shutil.copymode(str(path), str(tmp))
+
+    replace_file(path, write)
+    return True
+
+
+def replace_file(target, write):
+    """先由 write(临时文件) 写在旁边，再整体换上去。中途出错时原来的文件不受影响。"""
+    fd, name = tempfile.mkstemp(prefix=".aiw-", dir=str(target.parent))
+    os.close(fd)
+    try:
+        write(Path(name))
+        os.replace(name, str(target))
+    except BaseException:
+        os.unlink(name)
+        raise
 
 
 def check_supported(tool, access):
@@ -567,8 +706,20 @@ def git(cwd, *args, timeout=60):
     return result.returncode, (result.stdout if result.returncode == 0 else result.stderr).strip()
 
 
-def inspect_source(source, base=None, offline=False):
-    """查原文件夹的状态。只读，不改它里面的任何东西。problems 里的每一条都要先问过人。"""
+def recent_branches(source, limit=10):
+    """本地分支，最近提交的在前，太多就只列前几个。"""
+    names = git(source, "for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)",
+                "refs/heads/")[1].splitlines()
+    if not names:
+        return "没有"
+    return "、".join(names[:limit]) + ("……（共 %d 个）" % len(names) if len(names) > limit else "")
+
+
+def inspect_source(source, project_file, base=None, offline=False):
+    """查原文件夹的状态。只读，不改它里面的任何东西。problems 里的每一条都要先问过人。
+
+    主分支：先听 base，再看 project_file 里写的，都没有才自己认。
+    """
     source = Path(source).expanduser().resolve()
     info = {"path": str(source), "project": source.name, "is_git": False, "problems": []}
     if not source.is_dir():
@@ -587,7 +738,13 @@ def inspect_source(source, base=None, offline=False):
 
     info["current_branch"] = git(source, "branch", "--show-current")[1] or None
     info["remote"] = "origin" if git(source, "remote", "get-url", "origin")[0] == 0 else None
-    if not base:
+    configured = None if base else read_project_file(project_file).get("base")
+    if configured:
+        base = configured
+        if git(source, "rev-parse", "--verify", "-q", "refs/heads/" + base)[0] != 0:
+            info["problems"].append("%s 里写的主分支 %s 在原文件夹里不存在" % (project_file, base))
+            base = None
+    elif not base:
         code, head = git(source, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
         candidates = [head.split("/", 1)[1]] if code == 0 and "/" in head else []
         candidates += ["main", "master"]
@@ -598,7 +755,9 @@ def inspect_source(source, base=None, offline=False):
         base = None
     info["base"] = base
     if not base:
-        info["problems"].append("认不出哪个是主分支，请用 --base 指明")
+        info["problems"].append(
+            '认不出哪个是主分支。两种办法：用 --base <分支名> 指明，或者在 %s 里写一行 base = "<分支名>"。'
+            "本地分支（最近提交的在前）：%s" % (project_file, recent_branches(source)))
 
     dirty = [line for line in git(source, "status", "--porcelain")[1].splitlines() if line.strip()]
     info["uncommitted"] = len(dirty)
@@ -631,23 +790,36 @@ def inspect_source(source, base=None, offline=False):
     return info
 
 
+def project_name(args):
+    """--project 指定的项目名；没指定就是原文件夹的名字。check 和 start 要认成同一个。"""
+    name = args.project or Path(args.source).expanduser().resolve().name
+    if not name or "/" in name or name in (".", ".."):
+        raise AiwError("项目名不能是空的，也不能带 /，收到的是 %r" % name)
+    return name
+
+
 def cmd_check(args):
-    print(json.dumps(inspect_source(args.source, args.base, args.offline), ensure_ascii=False, indent=2))
+    project = project_name(args)
+    info = inspect_source(args.source, project_file_of(load_models(), project), args.base, args.offline)
+    info["project"] = project
+    print(json.dumps(info, ensure_ascii=False, indent=2))
     return EXIT_OK
 
 
 def cmd_start(args):
     models = load_models()
-    info = inspect_source(args.source, args.base, args.offline)
+    project = project_name(args)
+    work_id = "%s/%s" % (project, args.work)
+    parse_work_id(work_id)
+    project_file = project_file_of(models, project)
+    has_base = "base" in read_project_file(project_file)  # 写坏了就趁还没 clone 时报出来
+    info = inspect_source(args.source, project_file, args.base, args.offline)
     if not info["is_git"] or not info.get("base"):
         raise AiwError("开不了工：" + "；".join(info["problems"]))
     if info["problems"] and not args.as_is:
         raise AiwError("原文件夹有下面的情况，要先问过人。人说照现在的开始，再加 --as-is 重跑：\n- "
                        + "\n- ".join(info["problems"]))
     source, base = Path(info["path"]), info["base"]
-    project = args.project or info["project"]
-    work_id = "%s/%s" % (project, args.work)
-    parse_work_id(work_id)
     branch = args.branch or "aiw/" + args.work
     if git(source, "rev-parse", "--verify", "-q", "refs/heads/" + branch)[0] == 0:
         raise AiwError("原文件夹里已经有分支 %s，换一个工作名或用 --branch 换分支名" % branch)
@@ -672,10 +844,17 @@ def cmd_start(args):
             git(target, "config", key, value)
 
     state = register_work(models, work_id, source, target, branch, base)
+    recorded = False
+    if args.base and not has_base:
+        try:
+            recorded = record_base(project_file, base)
+        except (AiwError, OSError) as exc:  # 需求已经开好了，记不下只是下次还要带 --base
+            print("aiw：主分支没能记进 %s：%s" % (project_file, exc), file=sys.stderr)
     print(json.dumps({
         "work": work_id, "work_dir": str(target), "cache_dir": str(state.cache_dir),
         "project_notes": str(state.cache_dir.parent / "background.md"),
-        "branch": branch, "base": base, "identity": info["identity"],
+        "project_file": str(project_file),
+        "branch": branch, "base": base, "base_recorded": recorded, "identity": info["identity"],
     }, ensure_ascii=False, indent=2))
     return EXIT_OK
 
@@ -784,8 +963,15 @@ def cmd_run(args):
             raise AiwError("读不了角色说明 %s：%s" % (spec["instructions"], exc))
         prompt = role_text.rstrip() + "\n\n---\n\n# 这一次的具体交代\n\n" + prompt
 
+    diff = None
+    if args.role == "review" and spec["tool"] == "claude" and args.task:
+        diff = task_dir_of(cache_dir, args.task) / ("diff-%d.patch" % pick_round(data, args.task, args.round))
+        prompt = prompt.rstrip() + DIFF_NOTE % diff
+
     out = Path(args.out).expanduser().resolve() if args.out else None
     argv, capture_stdout = build_command(spec, prompt, work_dir, cache_dir, out)
+    if diff:
+        write_diff(data, diff)  # 放在 build_command 后面：它会先确认命令装了没有
     timeout = args.timeout if args.timeout is not None else settings(models)["timeout_seconds"]
 
     log_dir = cache_dir / "tasks" / args.task / "logs" if args.task else cache_dir / "logs"
@@ -875,12 +1061,443 @@ def cmd_run(args):
     summary = {key: run.get(key) for key in
                ("n", "task", "role", "tool", "model", "effort", "round", "result", "exit", "seconds",
                 "log", "out", "window_id", "note")}
+    if diff:
+        summary["diff"] = str(diff)
     if usage_note:
         summary["agy_usage_before"] = usage_note
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if run["result"] == "ok":
         return EXIT_OK
     return EXIT_QUOTA if run["result"] == "quota_suspected" else EXIT_FAILED
+
+
+# ---------- 拷样本、存改动、跑测试 ----------
+
+DIFF_NOTE = """
+
+---
+
+你不能运行命令，所以没提交的改动已经替你存成了文件：%s。先读它，不要尝试运行 `git diff` 或 `git status`。文件末尾“新文件”一节列出的文件不在改动内容里，请到当前目录里直接打开它们读。
+"""
+
+
+def task_dir_of(cache_dir, task_id):
+    return cache_dir / "tasks" / task_id
+
+
+def pick_round(data, task_id, given):
+    """这次算第几轮：指定了就用指定的，没指定就取任务现在的轮次，至少是 1。"""
+    if given is not None and given < 1:
+        raise AiwError("轮次从 1 开始，收到的是 %d" % given)
+    if not task_id:
+        if given is not None:
+            raise AiwError("--round 要和 --task 一起用")
+        return None
+    task = find_task(data, task_id)
+    if task is None:
+        raise AiwError("还没有任务 %s，先用 `aiw task` 登记" % task_id)
+    return given or max(1, task.get("round") or 0)
+
+
+def clone_dir_of(data):
+    work_dir = Path(data["work_dir"])
+    if not work_dir.is_dir():
+        raise AiwError("这件需求的 clone 不在了：%s" % work_dir)
+    return work_dir
+
+
+def looks_secret(name):
+    return any(fnmatch.fnmatchcase(name.lower(), pattern) for pattern in SECRET_NAMES)
+
+
+def symlink_below(top, path):
+    """从 top 往下（不含 top）到 path，返回第一个是符号链接的那一层；没有就返回 None。"""
+    step = top
+    for part in path.relative_to(top).parts:
+        step = step / part
+        if step.is_symlink():
+            return step
+    return None
+
+
+def is_inside(path, folder):
+    """path 是不是 folder 或在它里面。比的是文件夹本身，不是路径的写法：macOS 上大小写不同也是同一个。"""
+    return any(step.exists() and os.path.samefile(str(step), str(folder)) for step in [path] + list(path.parents))
+
+
+def cmd_copy_in(args):
+    if args.max_mb < 1:
+        raise AiwError("--max-mb 要大于 0")
+    cache_dir = cache_dir_of(load_models(), args.work)
+    source = Path(State(cache_dir).read()["source_dir"]).resolve()
+    if not source.is_dir():
+        raise AiwError("原文件夹不在了：%s" % source)
+
+    # 缓存里要是有指回原文件夹的符号链接，往里写就等于改原文件夹，所以一层都不许有
+    cache_dir = cache_dir.resolve()
+    samples = cache_dir / "research" / "samples"
+    dest = Path(os.path.normpath(str(samples / (args.to or ""))))
+    if dest != samples and samples not in dest.parents:
+        raise AiwError("--to 只能是 %s 里面的子目录，收到的是 %r" % (samples, args.to))
+    link = symlink_below(cache_dir, dest)
+    if link:
+        raise AiwError("%s 是符号链接，不往里拷，免得改到别处的文件" % link)
+    if is_inside(cache_dir, source):
+        raise AiwError("缓存目录 %s 在原文件夹里面，不能往里拷" % cache_dir)
+
+    copied, seen, skipped, total = [], set(), [], 0
+
+    def skip(path, reason):
+        skipped.append({"path": str(path), "reason": reason})
+
+    def refused_name(path):
+        """名字像密钥的不拷，.git 一律不拷。目录名是这样的，里面的也都不拷。"""
+        parts = path.relative_to(source).parts
+        if any(part.lower() == ".git" for part in parts):
+            skip(path, "是 git 的内部文件，加 --force 也不拷")
+        elif not args.force and any(looks_secret(part) for part in parts):
+            skip(path, "名字像密钥或令牌，确认没有秘密后加 --force")
+        else:
+            return False
+        return True
+
+    def copy_file(path):
+        nonlocal total
+        try:
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                return skip(path, "是符号链接")
+            if not stat.S_ISREG(info.st_mode):
+                return skip(path, "不是普通文件")
+            if refused_name(path):
+                return None
+            if info.st_size > args.max_mb * 1024 * 1024:
+                return skip(path, "有 %.1f MB，超过上限 %d MB" % (info.st_size / 1048576, args.max_mb))
+            target = dest / path.relative_to(source)
+            if target in seen:
+                return None  # 同一个文件被两个参数都包含了
+            link = symlink_below(cache_dir, target.parent)  # 要在建目录之前查，不然目录会建到链接那头去
+            if link:
+                return skip(path, "目标位置的 %s 是符号链接，不往里拷" % link)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            real_parent = Path(os.path.realpath(str(target.parent)))
+            if not is_inside(real_parent, samples) or is_inside(real_parent, source):
+                return skip(path, "目标位置实际在 %s，不在样本目录里" % real_parent)
+
+            # 已知的局限：查完到写入之间，别的进程要是正好把目录换成符号链接，这里发现不了
+            def write(tmp):
+                shutil.copyfile(str(path), str(tmp))
+                shutil.copymode(str(path), str(tmp))
+                os.utime(str(tmp), ns=(info.st_atime_ns, info.st_mtime_ns))
+
+            replace_file(target, write)
+        except OSError as exc:
+            return skip(path, "拷不了：%s" % exc)
+        seen.add(target)
+        copied.append(str(target))
+        total += info.st_size
+
+    def copy_given(given):
+        # 只认 ~ 和 ~/…；~$报表.docx 这种是普通文件名
+        expanded = os.path.expanduser(given) if given == "~" or given.startswith("~/") else given
+        path = Path(os.path.abspath(str(source / expanded)))
+        real = Path(os.path.realpath(str(path)))  # 不用 resolve()：符号链接绕圈时它会抛异常
+        if real == source:
+            return skip(path, "这是整个原文件夹，请指明里面的文件或子目录")
+        if source not in real.parents:
+            return skip(path, "不在原文件夹 %s 里面" % source)
+        # 从它往上直到原文件夹，中间哪一层是符号链接都不拷
+        step = path
+        while os.path.realpath(str(step)) != str(source) and not step.is_symlink():
+            step = step.parent
+        if os.path.realpath(str(step)) != str(source):
+            return skip(path, "是符号链接" if step == path else "路径里的 %s 是符号链接" % step)
+        path = real
+        if not path.exists():
+            return skip(path, "不存在")
+        if not path.is_dir():
+            return copy_file(path)
+        if refused_name(path):
+            return None
+        for folder, dirs, files in os.walk(str(path), onerror=lambda e: skip(e.filename, "读不了：%s" % e)):
+            keep = []
+            for name in sorted(dirs):
+                child = Path(folder) / name
+                if os.path.islink(str(child)):
+                    skip(child, "是符号链接")
+                elif not refused_name(child):
+                    keep.append(name)
+            dirs[:] = keep
+            for name in sorted(files):
+                copy_file(Path(folder) / name)
+
+    for given in args.paths:
+        try:
+            copy_given(given)
+        except (OSError, RuntimeError) as exc:  # 一个路径出错，不影响后面的
+            skip(given, "读不了：%s" % exc)
+
+    summary = {"dest": str(dest), "copied_count": len(copied), "copied": copied[:20],
+               "skipped": skipped, "total_bytes": total}
+    if len(copied) > 20:
+        summary["note"] = "copied 只列了前 20 个，一共 %d 个" % len(copied)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return EXIT_OK if copied and not skipped else EXIT_FAILED
+
+
+def write_diff(data, out):
+    """把 clone 里没提交的改动写成文件，给不能运行命令的模型读。返回 (改动的文件, 新文件)。"""
+    work_dir = clone_dir_of(data)
+
+    def output(*args):
+        # 不用上面的 git()：它会去掉首尾空白，改动内容要原样保留
+        try:
+            result = subprocess.run(["git", "-C", str(work_dir), "-c", "core.quotepath=false"] + list(args),
+                                    capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AiwError("取不到没提交的改动：%s" % exc)
+        if result.returncode != 0:
+            raise AiwError("取不到没提交的改动：%s" % result.stderr.decode("utf-8", "replace").strip())
+        return result.stdout
+
+    def names(raw):
+        return [name for name in raw.decode("utf-8", "replace").split("\0") if name]
+
+    patch = output("diff", "--no-ext-diff", "--no-color", "HEAD")
+    tracked = names(output("diff", "--no-ext-diff", "--name-only", "-z", "HEAD"))
+    untracked = names(output("ls-files", "--others", "--exclude-standard", "-z"))
+
+    head = ["# 还没提交的改动", "# 目录：%s" % work_dir, "# 生成时间：%s" % now(),
+            "# 改动的文件 %d 个，新文件 %d 个" % (len(tracked), len(untracked))]
+    if not tracked and not untracked:
+        head.append("# 没有任何没提交的改动")
+    tail = []
+    if untracked:
+        tail = ["", "# 新文件（git 还没管，上面的改动内容里没有它们，请直接打开这些文件读）："]
+        tail += ["# - " + name for name in untracked]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(("\n".join(head) + "\n\n").encode("utf-8") + patch
+                    + "".join(line + "\n" for line in tail).encode("utf-8", "replace"))
+    return tracked, untracked
+
+
+def cmd_diff(args):
+    cache_dir = cache_dir_of(load_models(), args.work)
+    data = State(cache_dir).read()
+    number = pick_round(data, args.task, args.round)
+    if args.out:
+        out = Path(args.out).expanduser().resolve()
+    elif args.task:
+        out = task_dir_of(cache_dir, args.task) / ("diff-%d.patch" % number)
+    else:
+        out = cache_dir / "diff.patch"
+    tracked, untracked = write_diff(data, out)
+    print(json.dumps({"out": str(out), "tracked_changed": tracked, "untracked": untracked},
+                     ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def stop_group(pgid, proc, grace=5):
+    """先请这一组进程退出，等它们收拾完；过了 grace 秒还在的由调用方强行终止。"""
+    kill_group(pgid, signal.SIGTERM)
+    deadline = time.time() + grace
+    while time.time() < deadline:
+        proc.poll()
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return  # 都退出了
+        time.sleep(0.05)
+
+
+def write_fd(fd, data, keep_going=lambda: True):
+    """把 data 写进 fd，一次只写一小段，每段之前问一下 keep_going。全写完返回 True，对方关了返回 False。
+
+    不经过 sys.stdout 和 sys.stderr 的缓冲：写的线程卡住时，缓冲的锁会让 Python 退不出去。
+    """
+    data = memoryview(data)
+    while data and keep_going():
+        try:
+            data = data[os.write(fd, data[:4096]):]
+        except BlockingIOError:
+            time.sleep(0.05)
+        except OSError:
+            return False
+    return not data
+
+
+def run_test_command(cmd, cwd, timeout, emit, interrupted):
+    """跑一条测试命令，输出边跑边交给 emit(内容, 能不能等终端)。返回 (退出码, 怎么停的)：None、"timeout" 或 "interrupted"。
+
+    不管怎么结束，都把它启动的进程一并清掉，免得留下的服务影响下一条。
+    """
+    proc = subprocess.Popen(cmd, shell=True, cwd=str(cwd), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    lock, ended, over = threading.Lock(), threading.Event(), threading.Event()
+
+    def pump():
+        for chunk in iter(lambda: os.read(proc.stdout.fileno(), 65536), b""):
+            with lock:
+                if not over.is_set():  # 脱离了进程组的残留进程后来的输出，不能算到下一条命令头上
+                    emit(chunk, lambda: not ended.is_set())
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    stopped, deadline = None, time.time() + timeout
+    while stopped is None:
+        try:
+            proc.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if interrupted["yes"]:
+                stopped = "interrupted"
+            elif time.time() >= deadline:
+                stopped = "timeout"
+    if stopped:
+        stop_group(proc.pid, proc)
+    kill_group(proc.pid, signal.SIGKILL)
+    proc.wait()
+    ended.set()  # 从这里起不再等终端，管道里剩下的马上全部写进日志
+    thread.join(timeout=2)
+    locked = lock.acquire(timeout=2)  # 正常马上就能拿到；万一上面的线程卡在写日志，也不陪它等
+    over.set()
+    if locked:
+        lock.release()
+    return {None: proc.returncode, "timeout": 124, "interrupted": 130}[stopped], stopped
+
+
+def cmd_test(args):
+    models = load_models()
+    cache_dir = cache_dir_of(models, args.work)
+    state = State(cache_dir)
+    data = state.read()
+    work_dir = clone_dir_of(data)
+    number = pick_round(data, args.task, args.round)
+    project_file = project_file_of(models, parse_work_id(args.work)[0])
+    config = read_project_file(project_file)
+    if not config.get("test"):
+        raise AiwError('不知道怎么跑测试：请在 %s 里写上测试命令，例如 test = ["make test"]' % project_file)
+    timeout = config.get("test_timeout_seconds", 1800)
+
+    if args.task:
+        log_path = task_dir_of(cache_dir, args.task) / ("test-%d.log" % number)
+        state.update(lambda d: find_task(d, args.task).update(step="测试"))
+    else:
+        log_path = cache_dir / "acceptance" / datetime.datetime.now().strftime("test-%Y%m%d-%H%M%S.log")
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log = open(log_path, "wb")
+    except OSError as exc:
+        raise AiwError("写不了日志 %s：%s" % (log_path, exc))
+
+    # 收到信号只记一笔，由下面的循环来收尾。不抛异常，连着来几个信号也不会打断收尾和最后的汇总。
+    interrupted = {"yes": False}  # 不用 threading.Event：信号处理里嵌套着 set() 会死锁
+
+    def on_signal(signum, frame):
+        interrupted["yes"] = True
+
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        # 用 nohup 之类启动时 SIGHUP 本来就是忽略的，照旧忽略：关掉终端不该打断测试
+        if sig != signal.SIGHUP or signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, on_signal)
+
+    # 日志是正式的记录，不能受终端影响；往终端显示只是尽力而为，单独放一个线程。
+    # gone：不再往终端写。dropped：因为终端没人读或已经关了，有输出没显示出来。
+    terminal = {"gone": sys.stderr is None, "dropped": False, "moved": 0.0}
+    to_show = queue.Queue()
+
+    def drop_terminal():
+        terminal.update(gone=True, dropped=True)
+
+    def show():
+        fd = sys.stderr.fileno()
+
+        def keep_going():
+            terminal["moved"] = time.monotonic()
+            return not terminal["gone"]
+
+        while True:
+            if not write_fd(fd, to_show.get(), keep_going) and not terminal["gone"]:
+                drop_terminal()
+            to_show.task_done()
+
+    if not terminal["gone"]:
+        threading.Thread(target=show, daemon=True).start()
+
+    results, log_error, ends_with_newline = [], None, True
+
+    def emit(chunk, may_wait=lambda: False):
+        nonlocal log_error, ends_with_newline
+        ends_with_newline = chunk.endswith(b"\n")
+        if log_error is None:
+            try:
+                log.write(chunk)
+                log.flush()
+            except (OSError, ValueError) as exc:
+                log_error = str(exc)  # 比如磁盘满了：日志不再写，但输出要接着收，不然测试会卡住
+        # 终端比命令慢时，命令还在跑就等一等它；它 1.5 秒一点没动，就当没人在看，以后都不显示了
+        began = time.monotonic()
+        while to_show.qsize() >= 32 and may_wait() and not terminal["gone"] and not interrupted["yes"]:
+            if time.monotonic() - max(began, terminal["moved"]) > 1.5:
+                drop_terminal()
+            time.sleep(0.005)
+        if to_show.qsize() >= 1024 and not terminal["gone"]:
+            drop_terminal()  # 不能等的时候也不能无限攒着
+        if not terminal["gone"] and not interrupted["yes"]:  # 被中断后只写日志
+            to_show.put(chunk)
+
+    def note(text):
+        emit((("" if ends_with_newline else "\n") + text + "\n").encode("utf-8", "replace"))
+
+    was_interrupted = False
+    for cmd in config["test"]:
+        if interrupted["yes"]:
+            was_interrupted = True
+            note("[被中断，后面的命令没有跑]")
+            break
+        begin = time.time()
+        note("$ " + cmd)
+        exit_code, stopped = run_test_command(cmd, work_dir, timeout, emit, interrupted)
+        seconds = round(time.time() - begin, 1)
+        results.append({"cmd": cmd, "exit": exit_code, "seconds": seconds, "timed_out": stopped == "timeout"})
+        if stopped == "interrupted":
+            was_interrupted = True
+            note("[被中断，用时 %s 秒，后面的命令没有跑]" % seconds)
+            break
+        if stopped == "timeout":
+            note("[超时：超过 %d 秒，已终止，用时 %s 秒]" % (timeout, seconds))
+        else:
+            note("[退出码 %d，用时 %s 秒]" % (exit_code, seconds))
+    deadline = time.monotonic() + 3
+    while to_show.unfinished_tasks and not terminal["gone"] and not interrupted["yes"]:
+        if time.monotonic() > deadline:
+            drop_terminal()  # 终端那边 3 秒还没显示完，不等了
+        time.sleep(0.005)
+    terminal["gone"] = True
+    # 结果已经定了。从这里起不再理会信号，不然 Python 退出时恢复默认处理，晚到的信号会改掉退出码
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
+    try:
+        log.close()
+    except OSError as exc:
+        log_error = log_error or str(exc)
+
+    passed = not was_interrupted and all(r["exit"] == 0 for r in results)
+    summary = {"passed": passed, "commands": results, "log": str(log_path)}
+    if was_interrupted:
+        summary["interrupted"] = True
+    if log_error:
+        summary["log_error"] = "日志没写全：" + log_error
+    if terminal["dropped"]:
+        summary["terminal_dropped"] = True  # 终端上显示的不全，以日志为准
+    if sys.stdout is not None:
+        # 没人读标准输出时也不能卡在这里：最多等 2 秒。退出码始终说明测试过没过
+        text = json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+        printer = threading.Thread(target=write_fd, daemon=True,
+                                   args=(sys.stdout.fileno(), text.encode("utf-8", "replace")))
+        printer.start()
+        printer.join(timeout=2)
+    return EXIT_OK if passed else EXIT_FAILED
 
 
 def cmd_close_tabs(args):
@@ -1161,7 +1778,8 @@ def build_parser():
 
     p = sub.add_parser("check", help="查原文件夹的状态：有没有 git、主分支是不是最新、有没有没提交的改动")
     p.add_argument("source", help="原文件夹")
-    p.add_argument("--base", help="主分支名；不填就自动认")
+    p.add_argument("--project", help="项目名，决定读哪份 project.toml；不填就用原文件夹的名字")
+    p.add_argument("--base", help="主分支名；不填就看 project.toml 里的 base，再没有就自动认")
     p.add_argument("--offline", action="store_true", help="不联网，不和远端比")
     p.set_defaults(func=cmd_check)
 
@@ -1170,7 +1788,7 @@ def build_parser():
     p.add_argument("work", help="工作名，例如 add-export")
     p.add_argument("--project", help="项目名；不填就用原文件夹的名字")
     p.add_argument("--branch", help="新分支名；不填就是 aiw/<工作名>")
-    p.add_argument("--base", help="主分支名；不填就自动认")
+    p.add_argument("--base", help="主分支名；不填就看 project.toml 里的 base，再没有就自动认")
     p.add_argument("--offline", action="store_true", help="不联网，不和远端比")
     p.add_argument("--as-is", action="store_true", help="人已经同意照原文件夹现在的样子开始")
     p.set_defaults(func=cmd_start)
@@ -1223,6 +1841,27 @@ def build_parser():
     p.add_argument("--timeout", type=int, help="最长多少秒，0 表示不限；默认取模型表里的设置")
     p.add_argument("--no-tab", action="store_true", help="不开 Rex 标签页，直接在当前终端跑")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("copy-in", help="把原文件夹里的文件拷到这件需求的缓存，给调研的模型读；不改原文件夹")
+    p.add_argument("work")
+    p.add_argument("paths", nargs="+", metavar="路径", help="原文件夹里的文件或目录；相对路径从原文件夹算起")
+    p.add_argument("--to", metavar="子目录", help="放到 research/samples/ 下的这个子目录里")
+    p.add_argument("--max-mb", type=int, default=20, help="单个文件最大多少 MB，超过的不拷（默认 20）")
+    p.add_argument("--force", action="store_true", help="名字像密钥的也拷；先确认里面没有秘密")
+    p.set_defaults(func=cmd_copy_in)
+
+    p = sub.add_parser("diff", help="把 clone 里没提交的改动存成文件，给不能运行命令的模型读")
+    p.add_argument("work")
+    p.add_argument("--task", help="属于哪个小任务；不填就存成 <缓存目录>/diff.patch")
+    p.add_argument("--round", type=int, help="第几轮；不填就取任务现在的轮次")
+    p.add_argument("--out", help="存到这个文件，不用默认位置")
+    p.set_defaults(func=cmd_diff)
+
+    p = sub.add_parser("test", help="在 clone 里跑 project.toml 写的测试命令，存日志")
+    p.add_argument("work")
+    p.add_argument("--task", help="属于哪个小任务；验收前完整跑一遍时不填")
+    p.add_argument("--round", type=int, help="第几轮；不填就取任务现在的轮次")
+    p.set_defaults(func=cmd_test)
 
     p = sub.add_parser("close-tabs", help="关掉已经跑完的运行留下的标签页")
     p.add_argument("work")
