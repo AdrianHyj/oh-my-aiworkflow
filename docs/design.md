@@ -74,16 +74,19 @@
 ```
 ~/.aiworkflow/<项目名>/
   background.md          项目备忘，跨需求复用：测试命令、环境准备步骤（默认放这里）
+  project.toml          项目设置，跨需求复用：主干分支、测试命令、每条命令的时限
   <工作名>/
     state.json           原文件夹、clone 的位置、分支、阶段；每个任务的状态、执行者、型号、轮次、起止时间
-    research/            调研报告
+    research/            调研报告；samples/ 是从原文件夹拷来的样本
     tasks/T1/
       task.md            任务说明
       result-1.md        第 1 轮写代码的模型自述
       test-1.log         指挥跑测试的输出
+      diff-1.patch       没提交的改动，审查的模型不能运行命令时读它
       review-1.md        审查意见
       triage-1.md        指挥的逐条判断
       logs/              每次运行的原始输出
+    acceptance/          开工前、验收前完整跑测试的输出
 ```
 
 - 看板扫 `~/.aiworkflow/` 下所有的 `state.json`，所以能跨项目列出各件工作在哪个文件夹、哪个分支、做到哪。
@@ -140,9 +143,9 @@
 | 文件 | 作用 |
 |---|---|
 | `skill/SKILL.md` | 指挥的规则：五个阶段怎么走、什么时候找人、不能做什么。把 `skill/` 软链接成 `~/.claude/skills/aiw` 后用 `/aiw` 进入 |
-| `skill/templates/` | 需求文档、拆分文档、任务说明、指挥的判断、验收报告、项目备忘六份模板，指挥照着写 |
+| `skill/templates/` | 需求文档、拆分文档、任务说明、指挥的判断、验收报告、项目备忘、项目设置七份模板，指挥照着写 |
 | `roles/` | 调研、写代码、审查三份角色说明。`aiw run` 派活时自动放在交代的话前面，因为 agy 和 Claude 读不到工作流仓库里的文件 |
-| `bin/aiw` | `check`（查原文件夹的状态）、`start`（clone、开分支、登记）、`run`（按模型表派一次活：开标签页、记日志、写状态）、`set` `task`（记进展）、`override`（临时换模型）、`close-tabs`（关掉跑完的标签页）、`models`（打印模型表）、`board`（看板）、`status`（打印一次进展） |
+| `bin/aiw` | `check`（查原文件夹的状态）、`start`（clone、开分支、登记）、`run`（按模型表派一次活：开标签页、记日志、写状态）、`copy-in`（把原文件夹里的样本拷到缓存）、`test`（跑项目的测试命令、存日志）、`diff`（把没提交的改动存成文件）、`set` `task`（记进展）、`override`（临时换模型）、`close-tabs`（关掉跑完的标签页）、`models`（打印模型表）、`board`（看板）、`status`（打印一次进展） |
 | `models.toml` | 模型表 |
 
 名字 `aiw` 是暂定的。
@@ -152,4 +155,4 @@
 1. `bin/aiw run` 和 `models.toml`：能按角色派活、记状态。（2026-12-28 已做，四个角色都在临时测试项目上实跑通过。）
 2. `aiw board`。（2026-12-28 已做，在 Rex 分屏里实跑通过。）
 3. `skill/SKILL.md`、角色说明、模板。（2026-12-28 已写，待审；同时给 `aiw` 加了 `check` 和 `start`。）
-4. 在一个个人项目上用真实需求走一遍，按结果修。
+4. 在一个个人项目上用真实需求走一遍，按结果修。（2026-12-28 已走完第一次，加了 `project.toml`、`copy-in`、`diff`、`test`，见 `decisions.md`。）
