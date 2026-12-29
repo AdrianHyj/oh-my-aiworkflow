@@ -7,9 +7,10 @@
 # instructions         角色说明，派活时自动放在交代的话前面；路径相对这个仓库
 
 [conductor]
-# 工作流改不了指挥的型号，只在开工时核对；不符就提醒人切换。
+# 工作流改不了指挥的型号和推理档，只在开工时核对；不符就提醒人切换。
 tool = "claude"
-model = "claude-fable-5-2"
+model = "claude-opus-5-6"
+effort = "xhigh"
 
 [roles.research]
 label = "调研"
