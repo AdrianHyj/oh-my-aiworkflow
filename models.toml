@@ -2,7 +2,7 @@
 # 改这里，处处生效。某件需求临时换模型用 `aiw override`，不改这个文件。
 #
 # 这个文件只用到 TOML 的一小部分：[分节]、字符串、整数、true/false。
-# access = "write"      可以改这件需求的 clone 和缓存目录
+# access = "write"      可以改干活的目录（任务的 worktree）和这件需求的缓存目录
 # access = "read-only"  只读
 # instructions         角色说明，派活时自动放在交代的话前面；路径相对这个仓库
 
@@ -51,3 +51,5 @@ work_root = "~/aiw"
 cache_root = "~/.aiworkflow"
 # 一次运行最长多少秒，超时就终止并记为超时。0 表示不限。
 timeout_seconds = 3600
+# 一件需求里最多同时做几个任务。每个同时做的任务占一个 worktree。
+max_parallel_tasks = 3
