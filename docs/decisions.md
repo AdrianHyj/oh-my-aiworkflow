@@ -28,13 +28,13 @@
 
    | 工作 | 工具 | 型号 | 推理档 |
    |---|---|---|---|
-   | 指挥 | Claude Code | Fable 5.2 | 会话设置 |
+   | 指挥 | Claude Code | Opus 5.6（最初定为 Fable 5.2，2026-12-28 改） | xhigh（最初跟会话设置，2026-12-28 改） |
    | 调研 | Claude Code | Sonnet 5.6 | 未定 |
    | 写代码（复杂） | agy | Gemini Neon (High)，即 `gemini-4-neon-high` | high |
    | 写代码（简单） | Codex | `gpt-6.2-sol` | xhigh |
    | 代码审查 | Codex | `gpt-6.3-astra` | high |
 
-10. 指挥的型号工作流改不了，开工时发现不是 Fable 5.2 就提醒人切换。
+10. 指挥的型号和推理档工作流改不了，开工时发现不是 Opus 5.6、xhigh 就提醒人切换；人可以随时用 `/model` 换，工作流不拦。（最初定为 Fable 5.2、不管推理档，2026-12-28 人改为 Opus 5.6、固定要求 xhigh。）
 11. 每个小任务的“复杂”“简单”由指挥直接判定并写理由，不需要人确认。它只决定代码由 agy 还是 Codex 写。（最初定为人确认，同日改为指挥直接定。）
 12. 审查一律用 Codex。Codex 自己写的代码，也另开一个新的 Codex 会话来审，不带写代码时的上下文。
 

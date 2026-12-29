@@ -652,7 +652,8 @@ def cmd_models(args):
     models = load_models()
     conductor = models.get("conductor", {})
     rows = [("角色", "工作", "工具", "型号", "推理档", "权限")]
-    rows.append(("conductor", "指挥", conductor.get("tool", ""), conductor.get("model", ""), "会话设置", ""))
+    rows.append(("conductor", "指挥", conductor.get("tool", ""), conductor.get("model", ""),
+                 conductor.get("effort", "会话设置"), ""))
     for key, role in models.get("roles", {}).items():
         rows.append((key, role.get("label", ""), role.get("tool", ""), role.get("model", ""),
                      role.get("effort", "默认"), role.get("access", "")))
