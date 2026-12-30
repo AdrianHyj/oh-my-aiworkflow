@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "tasks"],
+  "properties": {
+    "summary": { "type": "string" },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "description", "complexity", "complexity_reason", "depends_on", "owns", "test_points", "accept_cmd", "profile"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^T[0-9]+$" },
+          "title": { "type": "string" },
+          "description": { "type": "string" },
+          "complexity": { "type": "string", "enum": ["simple", "complex"] },
+          "complexity_reason": { "type": ["string", "null"] },
+          "depends_on": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^T[0-9]+$" }
+          },
+          "owns": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          },
+          "test_points": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          },
+          "accept_cmd": { "type": "string" },
+          "profile": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

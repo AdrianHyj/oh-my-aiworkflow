@@ -1,0 +1,1415 @@
+-- Entrypoint for `rex do lua/main.lua cmd=<command> ...`
+-- Dispatches CLI & daemon commands cleanly using pure Lua 5.1 modules.
+
+local script_path = debug.getinfo(1, "S").source
+if script_path:sub(1, 1) == "@" then script_path = script_path:sub(2) end
+local lua_dir = script_path:match("^(.*)/[^/]+$") or "."
+local default_repo_root = lua_dir:match("^(.*)/[^/]+$") or lua_dir
+
+local lua_glob = lua_dir .. "/?.lua"
+if not package.path:find(lua_glob, 1, true) then
+  package.path = lua_glob .. ";" .. package.path
+end
+
+local util = require("util")
+local config = require("config")
+local state = require("state")
+local dag = require("dag")
+local git = require("git")
+local agent = require("agent")
+local rexc = require("rex_compat")
+local daemon = require("daemon")
+local handoff = require("handoff")
+local board = require("board")
+local stream_view = require("stream_view")
+
+local args = rex.args or {}
+local repo_root = args.repo_root or default_repo_root
+local cmd = args.cmd or "help"
+
+local function must(val, err)
+  if val == nil or val == false then error(tostring(err or "operation failed"), 0) end
+  return val
+end
+
+local cfg = must(config.load_models(repo_root))
+
+local function resolve_run_dir()
+  if args.run_dir and args.run_dir ~= "" then
+    return args.run_dir
+  end
+  if args.project and args.work then
+    return state.run_dir(cfg, args.project, args.work)
+  end
+  error("missing run_dir (or project + work)", 0)
+end
+
+local function sync_plan_into_state(rdir, st, plan_path)
+  local plan = must(util.read_json(plan_path))
+  local valid, errs = dag.validate_plan(plan)
+  if not valid then
+    error("plan validation failed:\n- " .. table.concat(errs, "\n- "), 0)
+  end
+
+  local prev_tasks = st.tasks or {}
+  local is_midflight = st.cloned == true and (st.stage == "dispatch" or st.stage == "working" or st.stage == "verify")
+  st.tasks = {}
+  st.task_order = {}
+  local lock_pats = (cfg.settings and cfg.settings.lockfile_patterns) or {}
+  for _, t in ipairs(plan.tasks) do
+    local entry = util.deepcopy(t)
+    local old = is_midflight and prev_tasks[t.id] or nil
+    if old then
+      -- Preserve runtime progress, worktree, and completed status across mid-run CR / spec_change plan updates!
+      entry.status = old.status or "pending"
+      entry.round = old.round or 0
+      entry.merged_sha = old.merged_sha
+      entry.completed_at = old.completed_at
+      entry.worktree_slot = old.worktree_slot
+      entry.worktree_dir = old.worktree_dir
+      entry.task_branch = old.task_branch
+      entry.base_sha = old.base_sha
+      entry.coder_profile = old.coder_profile
+      entry.coder_tool = old.coder_tool
+      entry.last_profile = old.last_profile
+      entry.last_tool = old.last_tool
+      entry.last_model = old.last_model
+      entry.last_session_id = old.last_session_id
+      entry.override = old.override
+      entry.rejected_findings = old.rejected_findings
+      entry.waiting_human = old.waiting_human
+      entry.waiting_kind = old.waiting_kind
+      entry.waiting_reason = old.waiting_reason
+      entry.waiting_options = old.waiting_options
+      entry.scope_drift = nil
+    else
+      entry.status = "pending"
+      entry.round = 0
+    end
+    entry.touches_lockfile = dag.task_touches_lockfile(entry, lock_pats)
+    st.tasks[t.id] = entry
+    st.task_order[#st.task_order + 1] = t.id
+  end
+
+  if st.cloned and st.clone_dir and util.file_exists(util.join_path(st.clone_dir, ".git")) then
+    local rel_plan = util.join_path(st.docs_dir or ("docs/" .. st.work), "02-plan.json")
+    local dst_plan = util.join_path(st.clone_dir, rel_plan)
+    if util.normalize_path(plan_path) ~= util.normalize_path(dst_plan) then
+      local raw_plan = util.read_file(plan_path)
+      if raw_plan then util.atomic_write(dst_plan, raw_plan) end
+    end
+    st.plan_path = dst_plan
+    local cache_spec = util.join_path(rdir, "01-spec.md")
+    local dst_spec = util.join_path(st.clone_dir, util.join_path(st.docs_dir or ("docs/" .. st.work), "01-spec.md"))
+    if util.file_exists(cache_spec) and util.normalize_path(cache_spec) ~= util.normalize_path(dst_spec) then
+      local raw_spec = util.read_file(cache_spec)
+      if raw_spec then util.atomic_write(dst_spec, raw_spec) end
+      st.spec_path = dst_spec
+    end
+  else
+    st.plan_path = plan_path
+    st.stage = "plan"
+  end
+  return #st.task_order
+end
+
+local function save_control(rdir, st)
+  return state.save(rdir, st, { is_control = true })
+end
+
+local function generate_plan_headless(rdir, st, out_plan_path)
+  local spec_p = st.spec_path or util.join_path(rdir, "01-spec.md")
+  if not util.file_exists(spec_p) then
+    error("cannot generate plan: missing spec file at " .. tostring(spec_p), 0)
+  end
+  local prof = must(agent.resolve_profile(cfg, st, "plan", nil))
+  local role_cfg = cfg.roles.plan or {}
+  local schema_path = role_cfg.schema and util.join_path(repo_root, role_cfg.schema) or util.join_path(repo_root, "schemas", "plan.schema.json")
+  local timeout_sec = role_cfg.timeout_seconds or 1200
+  local tmp_out = util.join_path(rdir, "out-plan.txt")
+  os.remove(tmp_out)
+
+  local body = string.format(
+    "Read the frozen specification at `%s` and inspect the repository at `%s`.\nDecompose the work into an acyclic task DAG matching the strict JSON schema (include affected existing test files in `owns`).",
+    spec_p,
+    tostring((st.cloned and st.clone_dir) or st.origin_repo or ".")
+  )
+  local full_prompt = agent.compose_prompt(cfg, "plan", body)
+  local child_argv = must(agent.build_headless_cmd(cfg, prof, "plan", {
+    cwd = (st.cloned and st.clone_dir) or st.origin_repo,
+    add_dirs = { state.project_cache_dir(cfg, st.project), rdir },
+    prompt = full_prompt,
+    schema_path = schema_path,
+    output_file = tmp_out,
+    timeout_seconds = timeout_sec,
+    access = "read-only",
+  }))
+
+  local r, rerr = rex.exec(child_argv, {
+    cwd = (st.cloned and st.clone_dir) or st.origin_repo,
+    timeout = timeout_sec,
+  })
+  if not r or not r.ok then
+    error("headless plan generation failed: " .. util.trim((r and (r.stderr ~= "" and r.stderr or r.stdout)) or tostring(rerr)), 0)
+  end
+
+  local parsed = agent.parse_output(prof.tool, (r.stdout or "") .. "\n" .. (r.stderr or ""), tmp_out, nil)
+  local plan_obj = parsed.structured or util.extract_json(parsed.text or "")
+  if type(plan_obj) ~= "table" or type(plan_obj.tasks) ~= "table" then
+    error("headless plan did not return valid plan JSON", 0)
+  end
+  local valid, verrs = dag.validate_plan(plan_obj)
+  if not valid then
+    error("generated plan failed validation:\n- " .. table.concat(verrs, "\n- "), 0)
+  end
+  local target_path = out_plan_path or util.join_path(rdir, "02-plan.json")
+  must(util.write_json(target_path, plan_obj, true))
+  return target_path, plan_obj
+end
+
+local function approve_and_materialize_clone(rdir, st, opts)
+  opts = opts or {}
+  if st.is_git == false then
+    error("discussion-only run (non-git directory): initialize git first before dispatching tasks", 0)
+  end
+  if #(st.task_order or {}) == 0 then error("no tasks loaded", 0) end
+  if type(opts.approved_tasks) == "table" then
+    local approved = {}
+    for _, tid in ipairs(opts.approved_tasks) do approved[tid] = true end
+    for _, tid in ipairs(st.task_order) do
+      if not approved[tid] and st.tasks[tid].status == "pending" then
+        st.tasks[tid].status = "skipped"
+      end
+    end
+  end
+
+  if not st.cloned or not st.clone_dir or not util.file_exists(util.join_path(st.clone_dir, ".git")) then
+    local pre = git.preflight(st.origin_repo, st.base_branch)
+    if not pre.ok then
+      local msgs = {}
+      for _, iss in ipairs(pre.issues or {}) do msgs[#msgs + 1] = iss.message end
+      if opts.strict_preflight == true and not opts.as_is then
+        error("preflight blocked before cloning (pass as_is=true to proceed anyway): " .. table.concat(msgs, "; "), 0)
+      end
+      for _, m in ipairs(msgs) do
+        st.warnings[#st.warnings + 1] = "preflight: " .. m
+      end
+    end
+    local work_root = util.expand_home((cfg.settings and cfg.settings.work_root) or "~/aiw")
+    local clone_dir = util.join_path(work_root, st.project, st.work)
+    st.base_branch = pre.base_branch
+    st.branch = st.branch or ("aiw/" .. st.work)
+    must(git.clone_local(st.origin_repo, clone_dir, st.base_branch, st.branch))
+    st.clone_dir = clone_dir
+    st.cloned = true
+    state.record_event(st, "cloned", "cloned origin into " .. clone_dir .. " on branch " .. st.branch)
+  end
+
+  local to_commit = {}
+  if st.spec_path and util.file_exists(st.spec_path) then
+    if util.starts_with(st.spec_path, st.clone_dir) then
+      to_commit[#to_commit + 1] = st.spec_path:sub(#st.clone_dir + 2)
+    else
+      local rel_spec = util.join_path(st.docs_dir or ("docs/" .. st.work), "01-spec.md")
+      local dst_spec = util.join_path(st.clone_dir, rel_spec)
+      local raw_spec = util.read_file(st.spec_path)
+      if raw_spec then
+        util.atomic_write(dst_spec, raw_spec)
+        st.spec_path = dst_spec
+        to_commit[#to_commit + 1] = rel_spec
+      end
+    end
+  end
+  if st.plan_path and util.file_exists(st.plan_path) then
+    if util.starts_with(st.plan_path, st.clone_dir) then
+      to_commit[#to_commit + 1] = st.plan_path:sub(#st.clone_dir + 2)
+    else
+      local rel_plan = util.join_path(st.docs_dir or ("docs/" .. st.work), "02-plan.json")
+      local dst_plan = util.join_path(st.clone_dir, rel_plan)
+      local raw_plan = util.read_file(st.plan_path)
+      if raw_plan then
+        util.atomic_write(dst_plan, raw_plan)
+        st.plan_path = dst_plan
+        to_commit[#to_commit + 1] = rel_plan
+      end
+    end
+  end
+  if #to_commit > 0 then
+    git.commit_files_in_clone(st.clone_dir, to_commit, "docs: freeze spec and plan")
+  end
+  st.stage = "dispatch"
+  state.clear_waiting(st)
+  state.record_event(st, "plan_approved", "plan approved; ready for dispatch")
+  must(save_control(rdir, st))
+
+  local board_res = nil
+  if opts.open_board ~= false
+    and (cfg.settings and cfg.settings.auto_open_board ~= false)
+    and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false)
+  then
+    local ok_b, bres = pcall(board.ensure_open, cfg, repo_root, rdir, st, { restart = true })
+    if ok_b then board_res = bres end
+  end
+  return board_res
+end
+
+if cmd == "help" then
+  return {
+    commands = {
+      "new          (repo, work, goal?, as_is?, discuss_profile?, base_branch?, reuse_discuss?)",
+      "list         ()",
+      "status       (run_dir)",
+      "board        (run_dir, open?, once?, interval?, block_id?)",
+      "plan         (run_dir, plan_path?)",
+      "load-plan    (run_dir, plan_path)",
+      "approve-plan (run_dir, approved_tasks?)",
+      "start        (run_dir, plan_path?, approved_tasks?, start_daemon?)",
+      "ready        (run_dir)",
+      "override     (run_dir, role, profile, reopen_discuss?)",
+      "cr           (run_dir, reason, impacted?)",
+      "resolve      (run_dir, action=retry|escalate|fallback|skip|unfreeze|pause_conductor|resume_conductor|abort, profile?, task_id?)",
+      "push-back    (run_dir, skip_prompt?)",
+      "cleanup      (run_dir, mode=all|clone, force?)",
+      "discard      (run_dir, close_session?)",
+      "daemon       (run_dir)",
+      "reconcile    (run_dir)",
+      "models       ()",
+    },
+  }
+
+elseif cmd == "models" then
+  return { profiles = cfg.profiles, roles = cfg.roles, settings = cfg.settings }
+
+elseif cmd == "list" then
+  local runs = state.list_runs(cfg, { include_v1 = args.include_v1 == true })
+  local out = {}
+  for _, e in ipairs(runs) do
+    out[#out + 1] = {
+      run_id = e.state.run_id,
+      run_dir = e.rdir,
+      stage = e.state.stage,
+      branch = e.state.branch,
+      waiting_human = e.state.waiting_human,
+      waiting_kind = e.state.waiting_kind,
+      waiting_reason = e.state.waiting_reason,
+      freeze_dispatch = e.state.freeze_dispatch,
+    }
+  end
+  return { runs = out }
+
+elseif cmd == "new" then
+  local repo_raw = args.repo or "__empty__"
+  local work_input = must(args.work, "missing work name")
+  local work = util.slugify(work_input)
+  if work == "" then
+    error("invalid work name '" .. tostring(work_input) .. "': must include letters, numbers, or Chinese/Unicode characters", 0)
+  end
+  local goal = args.goal or ""
+  local repo
+  local project
+  if repo_raw == "__empty__" or util.trim(repo_raw) == "" then
+    local cache_root = util.expand_home((cfg.settings and cfg.settings.cache_root) or "~/.aiworkflow")
+    repo = util.join_path(cache_root, "_scratch", work)
+    must(util.mkdir_p(repo))
+    project = "_scratch"
+  else
+    repo = util.normalize_path(util.expand_home(util.trim(repo_raw)))
+    local dir_chk = rex.exec({ "test", "-d", repo })
+    if not dir_chk or not dir_chk.ok then
+      if args.create_dir then
+        must(util.mkdir_p(repo))
+      else
+        error("directory does not exist: " .. repo .. " (pass create_dir=true to create it)", 0)
+      end
+    end
+    project = util.basename(repo)
+  end
+  local pcfg = config.load_project_config(cfg, project)
+  local base_hint = args.base_branch or (pcfg and pcfg.base_branch)
+
+  local pre = git.preflight(repo, base_hint)
+  local is_git = (pre.reason ~= "no_git")
+
+  local rdir = state.run_dir(cfg, project, work)
+  must(util.mkdir_p(rdir))
+  local docs_dir = (pcfg and pcfg.docs_dir) or ("docs/" .. work)
+  local origin_repo = is_git and pre.repo_root or repo
+  local branch = is_git and (args.branch or ("aiw/" .. work)) or nil
+  local base_branch = is_git and pre.base_branch or nil
+  -- Deferred clone: discuss directly inside the ORIGINAL directory (zero new-repo trust dialog,
+  -- zero premature clone, zero untracked files in origin). Cloning happens on `approve-plan`.
+  local discuss_cwd = origin_repo
+  local spec_path = util.join_path(rdir, "01-spec.md")
+
+  if not util.file_exists(spec_path) then
+    local spec_tpl = string.format(
+      "# %s — Specification (v1)%s\n\n## Goal\n%s\n\n## Scope\n- TBD during discussion\n\n## Out of Scope\n- TBD\n\n## Acceptance Criteria\n- TBD\n",
+      work, is_git and "" or " (Discussion Only)", goal ~= "" and goal or "TBD"
+    )
+    must(util.atomic_write(spec_path, spec_tpl))
+  end
+
+  local workspace_label = work .. " · " .. project
+  local discuss_label = work .. " : Discuss"
+  local discuss_block_label = work .. " : discuss"
+
+  local sess
+  local session_id
+  local discuss_block_id
+  local discuss_window_id
+  local session_mode = args.session_mode or (cfg.settings and cfg.settings.session_mode) or "new"
+  local reuse_discuss = (args.reuse_discuss == true or args.reuse_discuss == "true")
+  local inherited_overrides = nil
+  local focus_result = nil
+
+  if reuse_discuss then
+    session_id = args.session_id or args.caller_session_id or rex.session_id
+    if not session_id or session_id == "" then
+      error("reuse_discuss=true requires an active Rex session (run inside Discuss or pass session_id=...)", 0)
+    end
+    local bl = rexc.list_blocks(session_id) or {}
+    local candidate_bid = args.discuss_block_id or os.getenv("REX_BLOCK")
+    for _, b in ipairs(bl) do
+      if candidate_bid and b.block_id == candidate_bid then
+        discuss_block_id = b.block_id
+        discuss_window_id = b.window_id
+        break
+      end
+    end
+    if not discuss_block_id then
+      for _, b in ipairs(bl) do
+        local low = tostring(b.label or ""):lower()
+        if util.ends_with(low, " : discuss") or util.ends_with(low, ":discuss") then
+          discuss_block_id = b.block_id
+          discuss_window_id = b.window_id
+          break
+        end
+      end
+    end
+    -- Inherit conductor profile override from the previous run in this Discuss session unless explicitly overridden
+    if not args.discuss_profile then
+      local prev_epoch = -1
+      for _, entry in ipairs(state.list_runs(cfg)) do
+        local ost = entry.state
+        if ost and ost.session_id == session_id and (tonumber(ost.created_epoch) or 0) >= prev_epoch then
+          prev_epoch = tonumber(ost.created_epoch) or 0
+          if type(ost.overrides) == "table" and ost.overrides.discuss then
+            inherited_overrides = {}
+            for _, crole in ipairs(handoff.CONDUCTOR_ROLES) do
+              if ost.overrides[crole] then
+                inherited_overrides[crole] = ost.overrides[crole]
+              end
+            end
+          end
+        end
+      end
+    end
+  elseif not args.skip_discuss then
+    local tmp_st = {
+      overrides = args.discuss_profile and { discuss = args.discuss_profile } or {},
+      exhausted_profiles = {},
+    }
+    local prof = must(agent.resolve_profile(cfg, tmp_st, "discuss", nil))
+    local mode_note = is_git
+      and ("模式：原目录讨论（勿改代码；plan 审批后 clone 至 ~/aiw/" .. project .. "/" .. work .. "，分支 " .. branch .. "）")
+      or "模式：纯需求讨论（非 git，无 clone/代码改动）"
+    local parts = {
+      mode_note,
+      "Spec: " .. spec_path,
+      "Run dir: " .. rdir,
+    }
+    if goal ~= "" then
+      parts[#parts + 1] = "目标: " .. goal
+    end
+    local init_prompt = agent.compose_prompt(cfg, "discuss", table.concat(parts, "\n"))
+    local argv = must(agent.build_interactive_cmd(prof, {
+      cwd = discuss_cwd,
+      add_dirs = { state.project_cache_dir(cfg, project), rdir },
+      prompt = init_prompt,
+    }))
+    local wrapped = agent.wrap_command(cfg, {
+      role = "discuss",
+      title = discuss_label,
+      cwd = discuss_cwd,
+      interactive = true,
+    }, argv)
+
+    if session_mode == "current" and (args.caller_session_id or rex.session_id) then
+      session_id = args.caller_session_id or rex.session_id
+      local pane = must(rexc.spawn_pane{
+        session_id = session_id,
+        kind = "window",
+        window_label = discuss_label,
+        label = discuss_block_label,
+        focus = true,
+        command = wrapped,
+        cwd = discuss_cwd,
+        keep_open = true,
+      })
+      discuss_block_id = pane.block_id
+      discuss_window_id = pane.window_id
+      focus_result = rexc.focus_session_on_clients(session_id, discuss_window_id)
+    else
+      -- Dedicated workspace (<work> · <project>) opening directly into ONE clean <work>:Discuss tab
+      sess = must(rexc.create_session(workspace_label, discuss_cwd, discuss_label, {
+        command = wrapped,
+        keep_open = true,
+      }))
+      session_id = sess.session_id
+      discuss_window_id = sess.initial_windows and sess.initial_windows[1] and sess.initial_windows[1].window_id or nil
+      discuss_block_id = sess.initial_windows and sess.initial_windows[1] and sess.initial_windows[1].block_ids and sess.initial_windows[1].block_ids[1] or nil
+      if discuss_block_id then
+        pcall(function()
+          rexc.ensure_attached(session_id)
+          rex.session.set_block_label{ session_id = session_id, block_id = discuss_block_id, label = discuss_block_label }
+        end)
+      end
+      -- Auto-jump connected Rex apps (Mac mini / MacBook Air) straight to the new workspace/tab
+      focus_result = rexc.focus_session_on_clients(session_id, discuss_window_id)
+    end
+  else
+    sess = rexc.create_session(workspace_label, discuss_cwd, work .. ":Main")
+    session_id = sess and sess.session_id or rex.session_id
+  end
+
+  local st = state.new_state{
+    project = project,
+    work = work,
+    host = args.host or (cfg.settings and cfg.settings.default_host) or "local",
+    origin_repo = origin_repo,
+    clone_dir = nil,
+    cloned = false,
+    is_git = is_git,
+    base_branch = base_branch,
+    branch = branch,
+    docs_dir = docs_dir,
+    spec_path = spec_path,
+    session_id = session_id,
+    discuss_block_id = discuss_block_id,
+    discuss_window_id = discuss_window_id,
+  }
+  if inherited_overrides then
+    for k, v in pairs(inherited_overrides) do
+      st.overrides[k] = v
+    end
+  end
+  if args.discuss_profile then
+    for _, crole in ipairs(handoff.CONDUCTOR_ROLES) do
+      st.overrides[crole] = args.discuss_profile
+    end
+  end
+  st.stage = "discuss"
+  state.record_event(
+    st,
+    "created",
+    reuse_discuss
+      and ("initialized " .. work .. " reusing active Discuss pane in origin " .. origin_repo .. " (clone deferred until approve-plan)")
+      or (is_git and ("initialized discuss in origin " .. origin_repo .. " (clone deferred until approve-plan)") or ("initialized discussion-only run (non-git) at " .. origin_repo)),
+    { cloned = false, is_git = is_git, reused_discuss = reuse_discuss }
+  )
+  must(state.save(rdir, st))
+
+  local board_res = nil
+  if (reuse_discuss or not args.skip_discuss)
+    and args.open_board ~= false
+    and (cfg.settings and cfg.settings.auto_open_board ~= false)
+    and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false)
+  then
+    local ok_b, bres = pcall(board.ensure_open, cfg, repo_root, rdir, st, { restart = true })
+    if ok_b then board_res = bres end
+  end
+
+  return {
+    run_id = st.run_id,
+    run_dir = rdir,
+    origin_repo = origin_repo,
+    clone_dir = nil,
+    cloned = false,
+    is_git = is_git,
+    branch = branch,
+    spec_path = spec_path,
+    session_id = session_id,
+    workspace_label = workspace_label,
+    discuss_block_id = discuss_block_id,
+    board_block_id = board_res and board_res.block_id or nil,
+    focus = focus_result,
+  }
+
+elseif cmd == "status" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  return { formatted = state.format_status(st), state = st }
+
+elseif cmd == "plan" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  local out_path = args.plan_path or util.join_path(rdir, "02-plan.json")
+  local generated_path = generate_plan_headless(rdir, st, out_path)
+  local count = sync_plan_into_state(rdir, st, generated_path)
+  state.record_event(st, "plan_generated", string.format("generated & loaded %d tasks into %s", count, generated_path))
+  must(save_control(rdir, st))
+  return { ok = true, plan_path = generated_path, task_count = count, task_order = st.task_order }
+
+elseif cmd == "load-plan" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  local plan_path = must(args.plan_path, "missing plan_path")
+  local count = sync_plan_into_state(rdir, st, plan_path)
+  state.record_event(st, "plan_loaded", string.format("loaded %d tasks from %s", count, plan_path))
+  must(save_control(rdir, st))
+  return { ok = true, task_count = count, task_order = st.task_order }
+
+elseif cmd == "approve-plan" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  if #(st.task_order or {}) == 0 then
+    local c1 = args.plan_path or util.join_path(rdir, "02-plan.json")
+    local c2 = util.join_path(rdir, "plan.json")
+    local found = util.file_exists(c1) and c1 or (util.file_exists(c2) and c2 or nil)
+    if found then
+      sync_plan_into_state(rdir, st, found)
+    end
+  end
+  local board_res = approve_and_materialize_clone(rdir, st, args)
+  return {
+    ok = true,
+    stage = st.stage,
+    clone_dir = st.clone_dir,
+    branch = st.branch,
+    board_block_id = board_res and board_res.block_id or nil,
+    ready = dag.ready_tasks(st, cfg),
+  }
+
+elseif cmd == "start" then
+  -- One-shot unattended launcher: auto-loads (or generates) 02-plan.json, clones repo,
+  -- commits frozen spec+plan, opens Progress Board split, and starts background wf_daemon!
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  if #(st.task_order or {}) == 0 then
+    local c1 = args.plan_path or util.join_path(rdir, "02-plan.json")
+    local c2 = util.join_path(rdir, "plan.json")
+    local found = util.file_exists(c1) and c1 or (util.file_exists(c2) and c2 or nil)
+    if not found then
+      found = generate_plan_headless(rdir, st, util.join_path(rdir, "02-plan.json"))
+    end
+    local cnt = sync_plan_into_state(rdir, st, found)
+    state.record_event(st, "plan_loaded", string.format("loaded %d tasks from %s", cnt, found))
+  end
+  local board_res = approve_and_materialize_clone(rdir, st, args)
+  local daemon_res = nil
+  if args.start_daemon ~= false then
+    daemon_res = handoff.ensure_daemon_alive(repo_root, rdir, st)
+  end
+  return {
+    ok = true,
+    stage = st.stage,
+    clone_dir = st.clone_dir,
+    branch = st.branch,
+    task_order = st.task_order,
+    board_block_id = board_res and board_res.block_id or nil,
+    daemon = daemon_res,
+  }
+
+elseif cmd == "ready" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  return { ready = dag.ready_tasks(st, cfg), freeze_dispatch = st.freeze_dispatch }
+
+elseif cmd == "override" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  local role = must(args.role, "missing role")
+  local profile = must(args.profile, "missing profile")
+  if role ~= "conductor" and not cfg.roles[role] then error("unknown role: " .. role, 0) end
+  if not cfg.profiles[profile] then error("unknown profile: " .. profile, 0) end
+
+  local is_conductor = handoff.is_conductor_switch(role, args.single_role == true)
+  if st.conductor_paused and not args.force and (is_conductor or handoff.is_conductor_subrole(role)) then
+    error(
+      string.format(
+        "conductor '%s' is paused waiting for quota recovery (switching is locked to prevent incomplete handover); wait for quota reset and choose 'Resume Conductor'",
+        tostring(st.conductor_profile_locked or st.overrides.discuss or "conductor")
+      ),
+      0
+    )
+  end
+  local old_conductor_profile = st.overrides.discuss or (cfg.roles.discuss and cfg.roles.discuss.profile) or "default"
+
+  if is_conductor then
+    -- Cascade across ALL conductor responsibilities so zero duties stay stuck on the old model!
+    for _, crole in ipairs(handoff.CONDUCTOR_ROLES) do
+      st.overrides[crole] = profile
+    end
+  else
+    st.overrides[role] = profile
+  end
+  st.exhausted_profiles[profile] = nil
+
+  -- Preempt any in-flight headless calls owned by the OLD conductor (triage / summary / plan)
+  -- so wf_daemon immediately re-runs them under the NEW conductor without penalty.
+  -- In-flight worker calls (code_* / review) keep running undisturbed and route their results to the new conductor!
+  local preempted_runs = {}
+  if is_conductor then
+    for rkey, rec in pairs(st.active_runs or {}) do
+      if handoff.is_conductor_subrole(rec.role) and rec.profile_name ~= profile then
+        rec.preempted_by_conductor_switch = true
+        preempted_runs[#preempted_runs + 1] = rkey
+        if rec.block_id then
+          pcall(rexc.close_block, st.session_id, rec.block_id)
+        end
+      end
+    end
+  end
+
+  state.record_event(
+    st,
+    "override",
+    is_conductor
+      and string.format("conductor handover (%s -> %s) across discuss/plan/triage/summary", tostring(old_conductor_profile), profile)
+      or string.format("role %s -> %s", role, profile),
+    { preempted = preempted_runs }
+  )
+
+  local new_discuss_block_id = nil
+  local new_discuss_window_id = nil
+  local closed_old_blocks = {}
+  local handoff_bundle = nil
+  local daemon_check = nil
+
+  if is_conductor and args.reopen_discuss ~= false then
+    local session_alive = false
+    if st.session_id and st.session_id ~= "" then
+      local sres = rexc.list_sessions()
+      for _, s in ipairs((sres and sres.sessions) or {}) do
+        if s.session_id == st.session_id then session_alive = true; break end
+      end
+    end
+
+    -- 1. Collect old Discuss block(s) and capture their full conversation scrollback BEFORE closing!
+    local old_blocks = {}
+    local old_window_id = st.discuss_window_id
+    local seen_old = {}
+    if session_alive then
+      if st.discuss_block_id and st.discuss_block_id ~= "" and rexc.block_exists(st.discuss_block_id, st.session_id) then
+        old_blocks[#old_blocks + 1] = st.discuss_block_id
+        seen_old[st.discuss_block_id] = true
+      end
+      local bl = rexc.list_blocks(st.session_id) or {}
+      local prefix1 = tostring(st.work) .. " : discuss"
+      local prefix2 = tostring(st.work) .. ":discuss"
+      for _, b in ipairs(bl) do
+        local lbl = tostring(b.label or "")
+        if b.block_id and not seen_old[b.block_id] and (
+          util.starts_with(lbl, prefix1) or util.starts_with(lbl, prefix2) or lbl == "WF:discuss"
+        ) then
+          old_blocks[#old_blocks + 1] = b.block_id
+          seen_old[b.block_id] = true
+          if not old_window_id and b.window_id then old_window_id = b.window_id end
+        end
+      end
+    end
+
+    -- 2. Make sure wf_daemon is alive if tasks are dispatched/running so monitoring never drops
+    if args.ensure_daemon ~= false then
+      daemon_check = handoff.ensure_daemon_alive(repo_root, rdir, st)
+    end
+
+    -- 3. Build complete handover bundle (conversation transcript + docs + active workers + task artifacts)
+    handoff_bundle = handoff.capture_and_build_bundle(cfg, rdir, st, old_conductor_profile, profile, old_blocks)
+
+    local ts_now = os.time()
+    local ack_path = util.join_path(handoff.handoff_dir(rdir), string.format("ack-%d-%s.ok", ts_now, profile))
+    local new_meta_path = util.join_path(handoff.handoff_dir(rdir), string.format("new-discuss-%d.meta.json", ts_now))
+    os.remove(ack_path)
+    os.remove(new_meta_path)
+
+    local prof = must(agent.resolve_profile(cfg, st, "discuss", nil, { profile_name = profile }))
+    local discuss_cwd = (st.cloned and st.clone_dir) or st.origin_repo
+    local mode_note = (st.is_git ~= false)
+      and ((st.cloned and st.clone_dir)
+        and ("模式：已在本地 clone `" .. st.clone_dir .. "`（分支 " .. tostring(st.branch) .. "，stage=" .. tostring(st.stage) .. "）")
+        or ("模式：原目录讨论（勿改代码；plan 审批后 clone 至 ~/aiw/" .. st.project .. "/" .. st.work .. "，分支 " .. tostring(st.branch) .. "）"))
+      or "模式：纯需求讨论（非 git，无 clone/代码改动）"
+    local takeover_note = handoff_bundle.has_active_work
+      and "你已正式接手正在执行的任务指挥权（含在跑任务完成后的 triage 裁决、summary 汇总与异常反馈处理）。先完整阅读交接包与实时反馈流，确认无误后立即写入「交接确认文件」（写入后系统才会关闭旧指挥窗口），再向用户简报当前进展。"
+      or "你已接手上一任指挥的全部对话记忆与文档。先完整阅读交接包与 Spec，确认掌握上下文后立即写入「交接确认文件」（写入后系统才会关闭旧指挥窗口），再无缝继续讨论（勿让用户重复已聊过的内容）。"
+
+    local init_prompt = agent.compose_prompt(cfg, "discuss", table.concat({
+      mode_note,
+      "交接包: " .. handoff_bundle.handoff_path,
+      "交接确认文件: " .. ack_path,
+      "实时反馈流: " .. handoff_bundle.live_feed_path,
+      "Spec: " .. tostring(st.spec_path),
+      "Run dir: " .. rdir,
+      takeover_note,
+    }, "\n"))
+    local argv = must(agent.build_interactive_cmd(prof, {
+      cwd = discuss_cwd,
+      add_dirs = { state.project_cache_dir(cfg, st.project), rdir },
+      prompt = init_prompt,
+    }))
+    local tab_label = st.work .. " : Discuss"
+    local block_label = st.work .. " : discuss"
+    local wrapped = agent.wrap_command(cfg, {
+      role = "discuss",
+      title = tab_label,
+      meta_path = new_meta_path,
+      cwd = discuss_cwd,
+      interactive = true,
+    }, argv)
+
+    if session_alive then
+      -- Mark old Discuss tab(s) as standby until the new conductor writes ack_path!
+      for _, obid in ipairs(old_blocks) do
+        pcall(function()
+          rexc.ensure_attached(st.session_id)
+          rex.session.set_block_label{ session_id = st.session_id, block_id = obid, label = st.work .. " : discuss:old" }
+        end)
+      end
+      if old_window_id then
+        pcall(function()
+          rexc.ensure_attached(st.session_id)
+          rex.session.set_window_label{ session_id = st.session_id, window_id = old_window_id, label = st.work .. " : Discuss (待交接确认)" }
+        end)
+      end
+
+      local pane = must(rexc.spawn_pane{
+        session_id = st.session_id,
+        kind = "window",
+        window_label = tab_label,
+        label = block_label,
+        focus = true,
+        command = wrapped,
+        cwd = discuss_cwd,
+        keep_open = true,
+      })
+      new_discuss_window_id = pane.window_id
+      new_discuss_block_id = pane.block_id
+
+      -- DO NOT close old_blocks yet! Record pending_handover and wait for new conductor's ACK!
+      if #old_blocks > 0 then
+        st.pending_handover = {
+          ack_path = ack_path,
+          meta_path = new_meta_path,
+          old_profile = old_conductor_profile,
+          new_profile = profile,
+          old_blocks = old_blocks,
+          old_window_id = old_window_id,
+          new_block_id = new_discuss_block_id,
+          new_window_id = new_discuss_window_id,
+          started_epoch = ts_now,
+          timeout_seconds = tonumber(args.handover_timeout) or 180,
+        }
+      end
+    else
+      local ws_label = st.work .. " · " .. st.project
+      local sess = must(rexc.create_session(ws_label, discuss_cwd, tab_label, {
+        command = wrapped,
+        keep_open = true,
+      }))
+      st.session_id = sess.session_id
+      new_discuss_window_id = sess.initial_windows and sess.initial_windows[1] and sess.initial_windows[1].window_id or nil
+      new_discuss_block_id = sess.initial_windows and sess.initial_windows[1] and sess.initial_windows[1].block_ids and sess.initial_windows[1].block_ids[1] or nil
+      if new_discuss_block_id then
+        pcall(function()
+          rexc.ensure_attached(st.session_id)
+          rex.session.set_block_label{ session_id = st.session_id, block_id = new_discuss_block_id, label = block_label }
+        end)
+      end
+    end
+
+    st.discuss_block_id = new_discuss_block_id
+    st.discuss_window_id = new_discuss_window_id
+    if new_discuss_block_id
+      and args.open_board ~= false
+      and (board.find_live_board_block(rdir, st) ~= nil or (
+        (cfg.settings and cfg.settings.auto_open_board ~= false)
+        and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false)
+      ))
+    then
+      pcall(board.ensure_open, cfg, repo_root, rdir, st, { relocate = true })
+    end
+    if args.focus_clients ~= false and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false) then
+      pcall(rexc.focus_session_on_clients, st.session_id, new_discuss_window_id)
+    end
+  end
+
+  must(save_control(rdir, st))
+  if st.pending_handover and args.spawn_watcher ~= false then
+    pcall(handoff.spawn_handover_watcher, repo_root, rdir)
+  end
+  return {
+    ok = true,
+    is_conductor_handover = is_conductor,
+    overrides = st.overrides,
+    preempted_runs = preempted_runs,
+    handoff_path = handoff_bundle and handoff_bundle.handoff_path or nil,
+    ack_path = st.pending_handover and st.pending_handover.ack_path or nil,
+    pending_handover = st.pending_handover ~= nil,
+    live_feed_path = handoff_bundle and handoff_bundle.live_feed_path or nil,
+    daemon_status = daemon_check,
+    discuss_block_id = new_discuss_block_id,
+    closed_old_blocks = closed_old_blocks,
+  }
+
+elseif cmd == "wait-handover" then
+  local rdir = resolve_run_dir()
+  local max_iters = tonumber(args.max_iters) or 400 -- ~200s at 0.5s intervals
+  for _ = 1, max_iters do
+    local st = state.load(rdir)
+    if not st or not st.pending_handover then
+      return { ok = true, status = "done" }
+    end
+    local res = handoff.reconcile_pending_handover(rdir, st)
+    if res.status == "confirmed" or res.status == "rolled_back" or res.status == "timeout" or res.status == "none" then
+      return { ok = true, result = res }
+    end
+    if rex.sleep then rex.sleep(0.5) else rex.exec({ "sleep", "0.5" }) end
+  end
+  return { ok = true, status = "max_iters" }
+
+elseif cmd == "cr" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  local reason = must(args.reason, "missing reason")
+  local impacted = {}
+  if type(args.impacted) == "string" and args.impacted ~= "" then
+    for id in args.impacted:gmatch("[^,%s]+") do impacted[#impacted + 1] = id end
+  elseif type(args.impacted) == "table" then
+    impacted = args.impacted
+  end
+  local impact = dag.classify_cr_impact(st, impacted)
+  local cr_num = #(st.changes or {}) + 1
+  local cr_id = string.format("CR-%03d", cr_num)
+  local cr_rel = util.join_path(st.docs_dir or ("docs/" .. st.work), "changes", cr_id .. ".md")
+  local cr_abs = (st.cloned and st.clone_dir) and util.join_path(st.clone_dir, cr_rel) or util.join_path(rdir, "changes", cr_id .. ".md")
+  local md = string.format(
+    "# %s\n\n- Date: %s\n- Previous spec version: v%d\n- Reason: %s\n- Completed affected (create follow-up task): %s\n- Active affected (choose wait vs abort): %s\n- Pending affected (update brief before dispatch): %s\n- Transitive downstream: %s\n",
+    cr_id, util.now_iso(), st.spec_version or 1, reason,
+    table.concat(impact.completed_affected, ", "),
+    table.concat(impact.active_affected, ", "),
+    table.concat(impact.pending_affected, ", "),
+    table.concat(impact.downstream, ", ")
+  )
+  must(util.atomic_write(cr_abs, md))
+  st.spec_version = (st.spec_version or 1) + 1
+  st.freeze_dispatch = true
+  st.freeze_reason = cr_id .. ": " .. reason
+  st.changes[#st.changes + 1] = {
+    id = cr_id,
+    path = cr_abs,
+    reason = reason,
+    impact = impact,
+    created_at = util.now_iso(),
+  }
+  state.set_waiting(st, "spec_change", st.freeze_reason, { "unfreeze", "abort" }, nil)
+  must(save_control(rdir, st))
+  return { ok = true, cr_id = cr_id, path = cr_abs, impact = impact }
+
+elseif cmd == "resolve" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  local action = must(args.action, "missing action")
+  local task_id = args.task_id
+  if not task_id then
+    for _, tid in ipairs(st.task_order or {}) do
+      if st.tasks[tid] and st.tasks[tid].waiting_human then
+        task_id = tid
+        break
+      end
+    end
+  end
+
+  if action == "fallback" then
+    if st.conductor_paused and not task_id and not args.force then
+      error("conductor switching is locked while waiting for conductor quota recovery; use 'resume_conductor' once quota resets", 0)
+    end
+    local prof = must(args.profile, "missing replacement profile")
+    if not cfg.profiles[prof] then error("unknown profile: " .. prof, 0) end
+    if task_id and st.tasks[task_id] then
+      local t = st.tasks[task_id]
+      t.override = prof
+      t.status = "pending"
+      state.clear_waiting(st, task_id)
+      state.record_event(st, "fallback", task_id .. " switched to " .. prof)
+    else
+      st.exhausted_profiles = {}
+      state.clear_waiting(st)
+    end
+    must(save_control(rdir, st))
+    return { ok = true, action = action, task_id = task_id, profile = prof }
+
+  elseif action == "retry" then
+    if task_id and st.tasks[task_id] then
+      local t = st.tasks[task_id]
+      t.status = "pending"
+      t.error_signatures = {}
+      t.round = math.max(0, (t.round or 1) - 1)
+      state.clear_waiting(st, task_id)
+      state.record_event(st, "retry", "requeued " .. task_id)
+    else
+      if st.stage == "summary" and not st.summary_path then
+        st.stage = "working"
+      end
+      state.clear_waiting(st)
+      state.record_event(st, "retry", "retrying run-level step")
+    end
+    must(save_control(rdir, st))
+    return { ok = true, action = action, task_id = task_id }
+
+  elseif action == "escalate" then
+    local t = task_id and st.tasks[task_id] or error("no waiting task to escalate", 0)
+    local role = t.code_role or ((t.complexity == "complex") and "code_complex" or "code_simple")
+    local prof = must(agent.resolve_profile(cfg, st, role, t, { ignore_exhausted = true }))
+    local argv = must(agent.build_interactive_cmd(prof, {
+      cwd = t.worktree_dir or st.clone_dir,
+      add_dirs = { state.project_cache_dir(cfg, st.project), rdir },
+      resume_session_id = t.last_session_id,
+      prompt = t.last_session_id and nil or ("Inspect and fix task " .. task_id .. " in this worktree. When done, exit so the orchestrator re-runs tests and review."),
+    }))
+    local esc_label = st.work .. " : " .. task_id .. ":Escalate"
+    local esc_meta = util.join_path(state.task_dir(rdir, task_id), string.format("meta-escalate-r%d.json", tonumber(t.round) or 1))
+    os.remove(esc_meta)
+    local wrapped = agent.wrap_command(cfg, {
+      role = "escalated",
+      task_id = task_id,
+      title = esc_label,
+      meta_path = esc_meta,
+      cwd = t.worktree_dir or st.clone_dir,
+      interactive = true,
+    }, argv)
+    local pane = must(rexc.spawn_pane{
+      session_id = st.session_id,
+      kind = "window",
+      window_label = esc_label,
+      label = st.work .. " : " .. task_id .. ":escalate",
+      focus = true,
+      command = wrapped,
+      cwd = t.worktree_dir or st.clone_dir,
+      keep_open = false,
+    })
+    t.escalated_block_id = pane.block_id
+    t.escalated_meta_path = esc_meta
+    state.record_event(st, "escalate", "opened interactive escalation pane for " .. task_id, { block_id = pane.block_id })
+    must(save_control(rdir, st))
+    return { ok = true, block_id = pane.block_id, task_id = task_id }
+
+  elseif action == "skip" then
+    local blocked_downstream = {}
+    if task_id and st.tasks[task_id] then
+      st.tasks[task_id].status = "skipped"
+      state.clear_waiting(st, task_id)
+      state.record_event(st, "skip", "skipped " .. task_id)
+      for _, tid in ipairs(st.task_order or {}) do
+        local ot = st.tasks[tid]
+        if ot and ot.status == "pending" and util.contains(ot.depends_on or {}, task_id) then
+          blocked_downstream[#blocked_downstream + 1] = tid
+        end
+      end
+      if #blocked_downstream > 0 then
+        st.warnings[#st.warnings + 1] = string.format("skipped %s blocks dependent task(s): %s", task_id, table.concat(blocked_downstream, ", "))
+      end
+    end
+    must(save_control(rdir, st))
+    return { ok = true, action = action, task_id = task_id, blocked_downstream = blocked_downstream }
+
+  elseif action == "unfreeze" then
+    if st.conductor_paused then
+      error("run is paused for conductor quota recovery; use action=resume_conductor instead of unfreeze", 0)
+    end
+    -- Sync any updated 01-spec.md & 02-plan.json from run_dir into clone_dir & task definitions
+    if st.cloned and st.clone_dir then
+      local cache_spec = util.join_path(rdir, "01-spec.md")
+      local dst_spec = util.join_path(st.clone_dir, util.join_path(st.docs_dir or ("docs/" .. st.work), "01-spec.md"))
+      if util.file_exists(cache_spec) then
+        local cs = util.read_file(cache_spec)
+        local ds = util.read_file(dst_spec)
+        if cs and cs ~= ds then
+          util.atomic_write(dst_spec, cs)
+          st.spec_path = dst_spec
+        end
+      end
+      local cache_plan = util.join_path(rdir, "02-plan.json")
+      if util.file_exists(cache_plan) then
+        pcall(sync_plan_into_state, rdir, st, cache_plan)
+      end
+    end
+    -- Re-queue any task paused on `spec_change` so wf_daemon continues its next round in its preserved worktree!
+    local requeued = {}
+    for _, tid in ipairs(st.task_order or {}) do
+      local t = st.tasks[tid]
+      if t and t.status == "waiting" and t.waiting_kind == "spec_change" then
+        local rnd = tonumber(t.round) or 1
+        local tdir = state.task_dir(rdir, tid)
+        local tri_path = util.join_path(tdir, string.format("triage-%d.json", rnd))
+        local rev_path = util.join_path(tdir, string.format("review-%d.json", rnd))
+        local marker = "<!-- rework-after-spec-change-r" .. tostring(rnd) .. " -->"
+        if util.file_exists(tri_path) and not tostring(t.description or ""):find(marker, 1, true) then
+          t.description = tostring(t.description or "") .. string.format(
+            "\n\n%s\n## 返工要求（Spec 修订后续做 Round %d）\n请重新阅读最新 Spec `%s`、上一轮审查 `%s` 与裁决 `%s`，在当前保留的 worktree 基础上修复全部 `fix` 与 `needs_spec_change` 条目并重跑全量 `accept_cmd`。",
+            marker, rnd + 1, tostring(st.spec_path or ""), rev_path, tri_path
+          )
+        end
+        t.status = "pending"
+        t.error_signatures = {}
+        state.clear_waiting(st, tid)
+        requeued[#requeued + 1] = tid
+      end
+    end
+    st.freeze_dispatch = false
+    st.freeze_reason = nil
+    state.clear_waiting(st)
+    state.record_event(st, "unfreeze", "dispatch resumed" .. (#requeued > 0 and (" (requeued " .. table.concat(requeued, ",") .. ")") or ""))
+    must(save_control(rdir, st))
+    return { ok = true, freeze_dispatch = false, requeued = requeued }
+
+  elseif action == "pause_conductor" then
+    local cprof = st.overrides.discuss or (cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
+    st.conductor_paused = true
+    st.conductor_profile_locked = cprof
+    st.freeze_dispatch = true
+    st.freeze_reason = args.reason or ("conductor '" .. cprof .. "' paused for quota recovery (draining active workers, switch locked)")
+    state.set_waiting(st, "conductor_quota", st.freeze_reason, { "resume_conductor", "abort" }, nil)
+    handoff.append_live_feed(rdir, "conductor_quota", st.freeze_reason)
+    must(save_control(rdir, st))
+    return { ok = true, conductor_paused = true, locked_profile = cprof }
+
+  elseif action == "resume_conductor" then
+    local cprof = st.conductor_profile_locked or st.overrides.discuss or (cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
+    local report_path = handoff.write_recovery_report(rdir, st)
+    st.conductor_paused = false
+    st.conductor_profile_locked = nil
+    st.pending_conductor_reports = {}
+    st.exhausted_profiles[cprof] = nil
+    st.freeze_dispatch = false
+    st.freeze_reason = nil
+    state.clear_waiting(st)
+    state.record_event(st, "conductor_resumed", "conductor '" .. cprof .. "' quota recovered; processing queued worker reports (" .. report_path .. ")")
+    must(save_control(rdir, st))
+    local daemon_res = nil
+    if args.ensure_daemon ~= false then
+      daemon_res = handoff.ensure_daemon_alive(repo_root, rdir, st)
+    end
+    return { ok = true, conductor_paused = false, profile = cprof, recovery_report = report_path, daemon = daemon_res }
+
+  elseif action == "abort" then
+    st.stage = "aborted"
+    state.clear_waiting(st)
+    state.record_event(st, "abort", "run aborted by human")
+    must(save_control(rdir, st))
+    return { ok = true, stage = "aborted" }
+  else
+    error("unknown resolve action: " .. action, 0)
+  end
+
+elseif cmd == "push-back" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  if st.is_git == false then
+    error("discussion-only run (non-git directory): nothing to push back", 0)
+  end
+  if st.stage == "done" and st.pushed_back and (not st.clone_dir or not util.file_exists(util.join_path(st.clone_dir, ".git"))) then
+    return { ok = true, already_pushed = true, branch = st.branch, origin_repo = st.origin_repo, run_dir = rdir }
+  end
+  if not st.cloned or not st.clone_dir then
+    error("not cloned yet; approve plan and run tasks before push-back", 0)
+  end
+  must(git.push_back_to_origin(st.clone_dir, st.branch))
+  st.pushed_back = true
+  st.stage = "done"
+  state.clear_waiting(st)
+  state.record_event(st, "pushed_back", "pushed branch " .. st.branch .. " to origin repo " .. st.origin_repo)
+  must(save_control(rdir, st))
+  if not args.skip_prompt and cfg.settings and cfg.settings.auto_prompt_on_complete ~= false then
+    local rex_bin = (os.getenv("HOME") or "") .. "/.local/bin/rex"
+    if not util.file_exists(rex_bin) then rex_bin = "rex" end
+    pcall(function()
+      rex.exec.start({ rex_bin, "do", "wf_cleanup_prompt", "run_dir=" .. rdir }, { detach = true })
+    end)
+  end
+  return { ok = true, branch = st.branch, origin_repo = st.origin_repo, run_dir = rdir }
+
+elseif cmd == "cleanup" then
+  local rdir = util.normalize_path(resolve_run_dir())
+  local mode = args.mode or "all"
+  if mode ~= "all" and mode ~= "clone" then
+    error("invalid cleanup mode (expected all or clone): " .. tostring(mode), 0)
+  end
+  local st = must(state.load(rdir))
+  if not args.force and st.stage ~= "done" and st.stage ~= "aborted" then
+    error("cannot cleanup run in stage '" .. tostring(st.stage) .. "' (only done/aborted allowed; pass force=true to override)", 0)
+  end
+  -- Refuse if daemon lock is held by an alive process
+  local lp = state.lock_path(rdir)
+  if util.file_exists(lp) then
+    local lock = util.read_json(lp)
+    if lock and lock.pid and util.is_pid_alive(lock.pid) then
+      error("cannot cleanup while daemon is still running (pid " .. tostring(lock.pid) .. ")", 0)
+    end
+  end
+
+  local cache_root = util.normalize_path(util.expand_home((cfg.settings and cfg.settings.cache_root) or "~/.aiworkflow"))
+  local work_root = util.normalize_path(util.expand_home((cfg.settings and cfg.settings.work_root) or "~/aiw"))
+
+  -- Guard strict containment so tampered state.json can never delete outside roots
+  if not util.starts_with(rdir, cache_root .. "/") then
+    error("refusing to cleanup run_dir outside cache_root: " .. rdir, 0)
+  end
+
+  local removed = {}
+  if st.is_git ~= false and st.cloned and st.clone_dir then
+    local clone_dir = util.normalize_path(st.clone_dir)
+    if not util.starts_with(clone_dir, work_root .. "/") then
+      error("refusing to cleanup clone_dir outside work_root: " .. clone_dir, 0)
+    end
+    if st.stage == "done" and not args.force and st.origin_repo and st.branch then
+      local chk = rex.exec({ "git", "rev-parse", "--verify", "refs/heads/" .. st.branch }, { cwd = st.origin_repo })
+      if not chk or not chk.ok then
+        error("refusing to delete clone: branch '" .. st.branch .. "' not found on origin repo " .. st.origin_repo, 0)
+      end
+    end
+    local wt_root = clone_dir .. ".worktrees"
+    if util.file_exists(util.join_path(clone_dir, ".git")) then
+      rex.exec({ "git", "worktree", "prune" }, { cwd = clone_dir })
+    end
+    if util.file_exists(wt_root) or rex.exec({ "test", "-d", wt_root }).ok then
+      local rw = rex.exec({ "rm", "-rf", wt_root })
+      if not rw or not rw.ok then error("failed to remove worktrees dir: " .. wt_root, 0) end
+      removed[#removed + 1] = wt_root
+    end
+    local rc = rex.exec({ "rm", "-rf", clone_dir })
+    if not rc or not rc.ok then error("failed to remove clone dir: " .. clone_dir, 0) end
+    removed[#removed + 1] = clone_dir
+  end
+
+  if mode == "all" then
+    -- Close this completed/aborted run's board & any leftover non-Discuss blocks if no active run shares them
+    if st.session_id and st.session_id ~= "" then
+      local live_b = board.find_live_board_block(rdir, st)
+      if live_b and live_b.block_id then
+        local shared_with_active = false
+        for _, entry in ipairs(state.list_runs(cfg)) do
+          local ost = entry.state
+          if ost and entry.rdir and util.normalize_path(entry.rdir) ~= rdir
+            and ost.session_id == st.session_id
+            and ost.stage ~= "done" and ost.stage ~= "aborted"
+          then
+            local orec = util.read_json(board.board_record_path(entry.rdir))
+            if orec and orec.block_id == live_b.block_id then
+              shared_with_active = true
+              break
+            end
+          end
+        end
+        if not shared_with_active then
+          pcall(rexc.close_block, st.session_id, live_b.block_id)
+        end
+      end
+      pcall(board.sweep_stale_run_blocks, cfg, "", st, { sweep_all_finished = true })
+    end
+    local rr = rex.exec({ "rm", "-rf", rdir })
+    if not rr or not rr.ok then error("failed to remove cache dir: " .. rdir, 0) end
+    removed[#removed + 1] = rdir
+  else
+    st.cloned = false
+    st.clone_dir = nil
+    st.cleaned_clone_at = util.now_iso()
+    state.record_event(st, "cleanup_clone", "removed clone & worktrees; kept cache logs")
+    must(save_control(rdir, st))
+  end
+
+  return { ok = true, run_id = st.run_id, mode = mode, removed = removed }
+
+elseif cmd == "discard" then
+  local rdir = util.normalize_path(resolve_run_dir())
+  local close_session = (args.close_session ~= false)
+  local st = must(state.load(rdir))
+
+  local cache_root = util.normalize_path(util.expand_home((cfg.settings and cfg.settings.cache_root) or "~/.aiworkflow"))
+  local work_root = util.normalize_path(util.expand_home((cfg.settings and cfg.settings.work_root) or "~/aiw"))
+  if not util.starts_with(rdir, cache_root .. "/") then
+    error("refusing to discard run_dir outside cache_root: " .. rdir, 0)
+  end
+
+  -- 1. Mark aborted first so any waking daemon stops immediately
+  st.stage = "aborted"
+  state.clear_waiting(st)
+  state.record_event(st, "discard", "aborted and discarding run")
+  pcall(save_control, rdir, st)
+
+  -- 2. Stop live wf_daemon if running
+  local killed_daemon = false
+  local lp = state.lock_path(rdir)
+  if util.file_exists(lp) then
+    local lock = util.read_json(lp)
+    local dpid = lock and tonumber(lock.pid)
+    if dpid and dpid > 0 and util.is_pid_alive(dpid) then
+      rex.exec({ "kill", "-TERM", tostring(math.floor(dpid)) })
+      for _ = 1, 15 do
+        if not util.is_pid_alive(dpid) then break end
+        if rex.sleep then rex.sleep(0.1) else rex.exec({ "sleep", "0.1" }) end
+      end
+      if util.is_pid_alive(dpid) then
+        rex.exec({ "kill", "-KILL", tostring(math.floor(dpid)) })
+      end
+      killed_daemon = true
+    end
+    state.release_lock(rdir)
+  end
+
+  -- 3. Best-effort close any active worker panes & live progress board pane
+  for _, rec in pairs(st.active_runs or {}) do
+    if rec.block_id then
+      pcall(rexc.close_block, st.session_id, rec.block_id)
+    end
+  end
+  local live_board = board.find_live_board_block(rdir, st)
+  if live_board and live_board.block_id then
+    pcall(rexc.close_block, st.session_id, live_board.block_id)
+  end
+
+  -- 4. Remove clone, worktrees, scratch dir (if _scratch), and run cache dir
+  local removed = {}
+  local candidate_clone = st.clone_dir and util.normalize_path(st.clone_dir) or nil
+  if not candidate_clone and st.is_git ~= false and st.project and st.project ~= "_scratch" and st.work then
+    local maybe = util.normalize_path(util.join_path(work_root, st.project, st.work))
+    if util.file_exists(util.join_path(maybe, ".git")) then
+      candidate_clone = maybe
+    end
+  end
+  if candidate_clone then
+    if not util.starts_with(candidate_clone, work_root .. "/") then
+      error("refusing to discard clone_dir outside work_root: " .. candidate_clone, 0)
+    end
+    local wt_root = candidate_clone .. ".worktrees"
+    if util.file_exists(util.join_path(candidate_clone, ".git")) then
+      rex.exec({ "git", "worktree", "prune" }, { cwd = candidate_clone })
+    end
+    if util.file_exists(wt_root) or rex.exec({ "test", "-d", wt_root }).ok then
+      local rw = rex.exec({ "rm", "-rf", wt_root })
+      if not rw or not rw.ok then error("failed to remove worktrees dir: " .. wt_root, 0) end
+      removed[#removed + 1] = wt_root
+    end
+    if util.file_exists(candidate_clone) or rex.exec({ "test", "-d", candidate_clone }).ok then
+      local rc = rex.exec({ "rm", "-rf", candidate_clone })
+      if not rc or not rc.ok then error("failed to remove clone dir: " .. candidate_clone, 0) end
+      removed[#removed + 1] = candidate_clone
+    end
+  end
+
+  if st.project == "_scratch" and st.origin_repo then
+    local scratch_dir = util.normalize_path(st.origin_repo)
+    if util.starts_with(scratch_dir, cache_root .. "/_scratch/") then
+      local rs = rex.exec({ "rm", "-rf", scratch_dir })
+      if rs and rs.ok then removed[#removed + 1] = scratch_dir end
+    end
+  end
+
+  local rr = rex.exec({ "rm", "-rf", rdir })
+  if not rr or not rr.ok then error("failed to remove cache dir: " .. rdir, 0) end
+  removed[#removed + 1] = rdir
+
+  -- 5. Close dedicated Rex workspace (never close shared sessions like Work / Normal!)
+  local session_closed = false
+  if close_session and st.session_id and st.session_id ~= "" then
+    local sres = rexc.list_sessions()
+    local target_label = nil
+    local fallback_sid = nil
+    if sres and sres.sessions then
+      for _, s in ipairs(sres.sessions) do
+        if s.session_id == st.session_id then
+          target_label = s.label or ""
+        else
+          if s.label == "Work" then
+            fallback_sid = s.session_id
+          elseif not fallback_sid and s.label == "Normal" then
+            fallback_sid = s.session_id
+          elseif not fallback_sid then
+            fallback_sid = s.session_id
+          end
+        end
+      end
+    end
+    local is_dedicated = target_label ~= nil and (
+      util.starts_with(target_label, tostring(st.work) .. " · ")
+      or util.starts_with(target_label, "wf:" .. tostring(st.project) .. "/")
+    )
+    if is_dedicated then
+      if fallback_sid and args.focus_fallback ~= false and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false) then
+        pcall(rexc.focus_session_on_clients, fallback_sid)
+      end
+      if rex.session_id == st.session_id then
+        -- Caller is inside the workspace being closed: destroy asynchronously after returning!
+        local rex_bin = (os.getenv("HOME") or "") .. "/.local/bin/rex"
+        if not util.file_exists(rex_bin) then rex_bin = "rex" end
+        pcall(function()
+          rex.exec.start({ "sh", "-c", 'sleep 0.2; exec "$1" kill "$2"', "wf-kill-self", rex_bin, st.session_id }, { detach = true })
+        end)
+        session_closed = true
+      else
+        local dres, derr = rexc.destroy_session(st.session_id)
+        session_closed = (dres ~= nil)
+        if not dres then
+          -- Fallback via rex kill CLI
+          local rex_bin = (os.getenv("HOME") or "") .. "/.local/bin/rex"
+          if not util.file_exists(rex_bin) then rex_bin = "rex" end
+          local kr = rex.exec({ rex_bin, "kill", st.session_id })
+          session_closed = (kr ~= nil and kr.ok == true)
+        end
+      end
+    end
+  end
+
+  return {
+    ok = true,
+    run_id = st.run_id,
+    killed_daemon = killed_daemon,
+    session_closed = session_closed,
+    removed = removed,
+  }
+
+elseif cmd == "stream-view" then
+  stream_view.run_stdin_filter(args.cwd)
+  return nil
+
+elseif cmd == "board" then
+  local rdir = resolve_run_dir()
+  if args.open == true or args.open == "true" then
+    local st = must(state.load(rdir))
+    return must(board.ensure_open(cfg, repo_root, rdir, st, {
+      interval = args.interval,
+      focus = args.focus == true or args.focus == "true",
+      relocate = args.relocate == true or args.relocate == "true",
+      restart = args.restart == true or args.restart == "true",
+    }))
+  elseif args.once == true or args.once == "true" then
+    local st = must(state.load(rdir))
+    local lines = board.render_run_box(cfg, rdir, st, {
+      columns = tonumber(args.columns) or 110,
+      rows = tonumber(args.rows) or 20,
+      interval = tonumber(args.interval) or 2,
+      inspect_worktrees = args.inspect_worktrees ~= false,
+    })
+    return { ok = true, lines = lines, rendered = table.concat(lines, "\n") }
+  end
+  return board.watch(cfg, rdir, {
+    interval = args.interval,
+    block_id = args.block_id,
+    max_ticks = args.max_ticks,
+  })
+
+elseif cmd == "reconcile" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  daemon.reconcile_once({ cfg = cfg, st = st, rdir = rdir })
+  return { ok = true, stage = st.stage, formatted = state.format_status(st) }
+
+elseif cmd == "daemon" or cmd == "watch" then
+  local rdir = resolve_run_dir()
+  local res, err = daemon.run_daemon(cfg, rdir)
+  if err then error(err, 0) end
+  return res
+
+else
+  error("unknown command: " .. tostring(cmd), 0)
+end
