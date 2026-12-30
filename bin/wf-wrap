@@ -1,0 +1,286 @@
+#!/bin/sh
+# wf-wrap: Run a workflow task command inside a Rex terminal pane with:
+#   - OSC 7501 program status reporting (working / done / error)
+#   - Live stdout/stderr tee to a log file while preserving exit status
+#   - Timeout watchdog with child process cleanup
+#   - Atomic JSON metadata file for the Rex Lua daemon
+#   - Optional OSC7577_TOKEN stripping for headless runs
+
+set -u
+
+meta_path=""
+log_path=""
+role="worker"
+task_id=""
+title="wf-task"
+timeout_sec=0
+work_dir=""
+interactive=0
+pretty=0
+app_id="oh-my-aiw"
+input_file=""
+
+WRAP_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$WRAP_DIR/.." && pwd)
+REX_BIN="${HOME:-}/.local/bin/rex"
+if [ ! -x "$REX_BIN" ]; then
+  REX_BIN="rex"
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --meta) meta_path="$2"; shift 2 ;;
+    --log) log_path="$2"; shift 2 ;;
+    --role) role="$2"; shift 2 ;;
+    --task) task_id="$2"; shift 2 ;;
+    --title) title="$2"; shift 2 ;;
+    --timeout) timeout_sec="$2"; shift 2 ;;
+    --cwd) work_dir="$2"; shift 2 ;;
+    --app) app_id="$2"; shift 2 ;;
+    --input) input_file="$2"; shift 2 ;;
+    --interactive) interactive=1; shift 1 ;;
+    --pretty) pretty=1; shift 1 ;;
+    --) shift; break ;;
+    *) echo "wf-wrap: unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [ $# -eq 0 ]; then
+  echo "wf-wrap: missing command after --" >&2
+  exit 2
+fi
+
+if [ -n "$work_dir" ]; then
+  cd "$work_dir" || {
+    echo "wf-wrap: failed to cd to $work_dir" >&2
+    exit 2
+  }
+fi
+
+# Ensure output directories exist
+if [ -n "$meta_path" ]; then
+  mkdir -p "$(dirname "$meta_path")"
+fi
+if [ -n "$log_path" ]; then
+  mkdir -p "$(dirname "$log_path")"
+fi
+
+# Strip ASCII control characters (LC_ALL=C keeps UTF-8 multibyte bytes 0x80-0xFF intact)
+b64_line() {
+  printf '%s' "$1" | LC_ALL=C tr '\000-\037\177' ' ' | base64 | LC_ALL=C tr -d '\r\n'
+}
+
+json_escape() {
+  # Escape backslash, double-quote, and control whitespace for valid JSON strings
+  printf '%s' "$1" | LC_ALL=C sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' | LC_ALL=C tr '\r\n' '  '
+}
+
+emit_osc7501() {
+  state="$1"
+  msg="$2"
+  rec_id=""
+  if [ -n "$task_id" ]; then
+    rec_id=$(printf '%s/%s' "$task_id" "$role" | LC_ALL=C tr -c 'A-Za-z0-9_.+-/' '_')
+  else
+    rec_id=$(printf '%s' "$role" | LC_ALL=C tr -c 'A-Za-z0-9_.+-' '_')
+  fi
+  title_b64=$(b64_line "$title")
+  msg_b64=$(b64_line "$msg")
+  if [ -n "$rec_id" ]; then
+    printf '\033]7501;state=%s:id=%s:app=%s:title=%s:msg=%s\033\\' "$state" "$rec_id" "$app_id" "$title_b64" "$msg_b64"
+  else
+    printf '\033]7501;state=%s:app=%s:title=%s:msg=%s\033\\' "$state" "$app_id" "$title_b64" "$msg_b64"
+  fi
+}
+
+write_meta() {
+  [ -z "$meta_path" ] && return 0
+  wm_status="$1"
+  wm_exit_code="$2"
+  wm_timed_out="$3"
+  wm_interrupted="$4"
+  wm_started_at="$5"
+  wm_ended_at="$6"
+  wm_child_pid="$7"
+  wm_duration=$((wm_ended_at - wm_started_at))
+  [ "$wm_duration" -lt 0 ] && wm_duration=0
+  tmp_meta="${meta_path}.tmp.$$"
+  cat > "$tmp_meta" <<EOF
+{
+  "status": "$(json_escape "$wm_status")",
+  "role": "$(json_escape "$role")",
+  "task_id": "$(json_escape "$task_id")",
+  "exit_code": $wm_exit_code,
+  "timed_out": $wm_timed_out,
+  "interrupted": $wm_interrupted,
+  "started_at": $wm_started_at,
+  "ended_at": $wm_ended_at,
+  "duration_seconds": $wm_duration,
+  "pid": $wm_child_pid,
+  "log_path": "$(json_escape "$log_path")"
+}
+EOF
+  mv -f "$tmp_meta" "$meta_path"
+}
+
+kill_tree() {
+  kt_pid="$1"
+  kt_sig="$2"
+  [ -z "$kt_pid" ] && return 0
+  if command -v pgrep >/dev/null 2>&1; then
+    for kt_child in $(pgrep -P "$kt_pid" 2>/dev/null); do
+      kill_tree "$kt_child" "$kt_sig"
+    done
+  elif command -v pkill >/dev/null 2>&1; then
+    pkill "-$kt_sig" -P "$kt_pid" 2>/dev/null || true
+  fi
+  kill "-$kt_sig" "$kt_pid" 2>/dev/null || true
+}
+
+# For headless runs, prevent child workers from registering stale OSC 7577 resume commands
+if [ "$interactive" -eq 0 ]; then
+  unset OSC7577_TOKEN
+fi
+
+started_at=$(date +%s)
+child_pid=""
+watchdog_pid=""
+timed_out_flag="${meta_path:-/tmp/wf-wrap-$$}.timeout"
+rc_file="${meta_path:-/tmp/wf-wrap-$$}.rc"
+interrupted=0
+rm -f "$timed_out_flag" "$rc_file"
+
+cleanup_children() {
+  if [ -n "$watchdog_pid" ]; then
+    kill "$watchdog_pid" 2>/dev/null || true
+    watchdog_pid=""
+  fi
+  if [ -n "$child_pid" ]; then
+    kill_tree "$child_pid" TERM
+    sleep 1
+    kill_tree "$child_pid" KILL
+  fi
+  rm -f "$timed_out_flag" "$rc_file"
+}
+
+on_signal() {
+  interrupted=1
+  cleanup_children
+  ended_at=$(date +%s)
+  write_meta "interrupted" 130 false true "$started_at" "$ended_at" "$$"
+  emit_osc7501 "error" "Interrupted"
+  exit 130
+}
+
+trap on_signal INT TERM HUP
+
+if [ "$interactive" -eq 1 ]; then
+  # Interactive TUI (claude / agy / codex): do NOT emit wf-wrap OSC 7501 child records!
+  # Interactive agents emit their own native OSC 7501 root status (working / done / blocked);
+  # a persistent wf-wrap child record id=<role> state=working would keep Rex spinning forever while idle.
+  write_meta "running" 0 false false "$started_at" "$started_at" "$$"
+  "$@"
+  exit_code=$?
+  ended_at=$(date +%s)
+  if [ "$exit_code" -eq 0 ]; then
+    write_meta "done" 0 false false "$started_at" "$ended_at" "$$"
+  else
+    write_meta "error" "$exit_code" false false "$started_at" "$ended_at" "$$"
+  fi
+  exit "$exit_code"
+else
+  emit_osc7501 "working" "Running $role"
+  write_meta "running" 0 false false "$started_at" "$started_at" "$$"
+  if [ -t 1 ]; then
+    printf '\033[1;36m▶ [%s]\033[0m role=%s  task=%s  cwd=%s\n\033[2m  实时流式显示模型每一步读取、修改与测试动作（原始日志写入 %s）…\033[0m\n\n' \
+      "$title" "$role" "${task_id:--}" "${work_dir:-$PWD}" "${log_path:-(stdout)}"
+  fi
+  # Headless: preserve 100% raw NDJSON in $log_path AND stream human-readable steps when attached to a PTY!
+  if [ -n "$log_path" ]; then
+    if [ "$pretty" -eq 1 ] && [ -t 1 ]; then
+      (
+        (
+          if [ -n "$input_file" ]; then
+            "$@" < "$input_file" 2>&1
+          else
+            "$@" 2>&1
+          fi
+          echo $? > "$rc_file"
+        ) | tee "$log_path" | "$REX_BIN" do "$REPO_ROOT/lua/main.lua" cmd=stream-view repo_root="$REPO_ROOT" cwd="${work_dir:-$PWD}"
+      ) &
+      child_pid=$!
+    else
+      (
+        if [ -n "$input_file" ]; then
+          "$@" < "$input_file" 2>&1
+        else
+          "$@" 2>&1
+        fi
+        echo $? > "$rc_file"
+      ) | tee "$log_path" &
+      child_pid=$!
+    fi
+  else
+    if [ -n "$input_file" ]; then
+      "$@" < "$input_file" &
+    else
+      "$@" &
+    fi
+    child_pid=$!
+  fi
+fi
+
+# Watchdog timer (disabled for interactive or timeout <= 0)
+if [ "$interactive" -eq 0 ] && [ "$timeout_sec" -gt 0 ] 2>/dev/null; then
+  (
+    sleep "$timeout_sec"
+    if kill -0 "$child_pid" 2>/dev/null; then
+      echo 1 > "$timed_out_flag"
+      kill_tree "$child_pid" TERM
+      sleep 2
+      kill_tree "$child_pid" KILL
+    fi
+  ) &
+  watchdog_pid=$!
+fi
+
+wait "$child_pid" 2>/dev/null
+wait_rc=$?
+
+if [ -n "$watchdog_pid" ]; then
+  kill "$watchdog_pid" 2>/dev/null || true
+  wait "$watchdog_pid" 2>/dev/null || true
+fi
+
+if [ -f "$rc_file" ]; then
+  exit_code=$(cat "$rc_file")
+  rm -f "$rc_file"
+else
+  exit_code=$wait_rc
+fi
+
+timed_out=false
+if [ -f "$timed_out_flag" ]; then
+  timed_out=true
+  rm -f "$timed_out_flag"
+fi
+
+ended_at=$(date +%s)
+
+if [ "$interrupted" -eq 1 ]; then
+  write_meta "interrupted" 130 false true "$started_at" "$ended_at" "$child_pid"
+  emit_osc7501 "error" "Interrupted"
+  exit 130
+elif [ "$timed_out" = "true" ]; then
+  write_meta "timeout" "$exit_code" true false "$started_at" "$ended_at" "$child_pid"
+  emit_osc7501 "error" "Timed out after ${timeout_sec}s"
+  exit 124
+elif [ "$exit_code" -eq 0 ]; then
+  write_meta "done" 0 false false "$started_at" "$ended_at" "$child_pid"
+  emit_osc7501 "done" "Completed (${role})"
+  exit 0
+else
+  write_meta "error" "$exit_code" false false "$started_at" "$ended_at" "$child_pid"
+  emit_osc7501 "error" "Failed (exit $exit_code)"
+  exit "$exit_code"
+fi

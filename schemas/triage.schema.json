@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision", "items", "summary", "spec_change_reason"],
+  "properties": {
+    "decision": { "type": "string", "enum": ["pass", "rework", "needs_spec_change"] },
+    "summary": { "type": "string" },
+    "spec_change_reason": { "type": ["string", "null"] },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding_id", "action", "reason"],
+        "properties": {
+          "finding_id": { "type": "string" },
+          "action": { "type": "string", "enum": ["fix", "reject", "needs_spec_change"] },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}

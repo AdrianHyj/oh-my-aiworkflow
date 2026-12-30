@@ -1,0 +1,964 @@
+-- Rex control plane for oh-my-aiworkflow v2.
+-- Loaded from ~/.config/rex/init.lua (via dofile/require after install.sh).
+-- Provides command-palette actions, exclusive "workflow" key mode, and
+-- cross-device rex.ui.input / rex.ui.pick human-in-the-loop prompts.
+--
+-- Reminder:
+--   - rex.ui.* works ONLY inside rex.action run() (NOT inside rex do scripts!)
+--   - Actions have a 30s execution limit (excluding human prompt wait time).
+--   - Long-running orchestration is launched via `rex.exec.start(..., { detach = true })`.
+
+local script_path = debug.getinfo(1, "S").source
+if script_path:sub(1, 1) == "@" then script_path = script_path:sub(2) end
+local rex_dir = script_path:match("^(.*)/[^/]+$") or "."
+local REPO_ROOT = rex_dir:match("^(.*)/[^/]+$") or rex_dir
+
+-- Add repo lua/ to package.path so control plane reuses core modules cleanly
+local lua_glob = REPO_ROOT .. "/lua/?.lua"
+if not package.path:find(lua_glob, 1, true) then
+  package.path = lua_glob .. ";" .. package.path
+end
+
+local config = require("config")
+local state = require("state")
+local util = require("util")
+
+local function load_cfg()
+  return config.load_models(REPO_ROOT)
+end
+
+local function find_rex_bin()
+  local local_bin = (os.getenv("HOME") or "") .. "/.local/bin/rex"
+  if util.file_exists(local_bin) then return local_bin end
+  return "rex"
+end
+
+local function run_wf(args_table, detach, log_path, session_id)
+  local rex_bin = find_rex_bin()
+  local main_lua = util.join_path(REPO_ROOT, "lua", "main.lua")
+  local json_args = rex.json.encode(args_table)
+  if detach then
+    local argv
+    if log_path and log_path ~= "" then
+      util.mkdir_p(util.dirname(log_path))
+      if session_id and session_id ~= "" then
+        argv = {
+          "sh", "-c",
+          'exec "$1" do -s "$2" "$3" --args "$4" >> "$5" 2>&1',
+          "wf-daemon",
+          rex_bin, session_id, main_lua, json_args, log_path,
+        }
+      else
+        argv = {
+          "sh", "-c",
+          'exec "$1" do "$2" --args "$3" >> "$4" 2>&1',
+          "wf-daemon",
+          rex_bin, main_lua, json_args, log_path,
+        }
+      end
+    else
+      if session_id and session_id ~= "" then
+        argv = { rex_bin, "do", "-s", session_id, main_lua, "--args", json_args }
+      else
+        argv = { rex_bin, "do", main_lua, "--args", json_args }
+      end
+    end
+    local h, err = rex.exec.start(argv, { detach = true })
+    if not h then error("failed to start workflow command: " .. tostring(err), 0) end
+    return { started = true, pid = h.pid, log_path = log_path }
+  end
+  local r, err = rex.exec({ rex_bin, "do", main_lua, "--args", json_args }, { timeout = 25 })
+  if not r then error("failed to run workflow command: " .. tostring(err), 0) end
+  if not r.ok then error(util.trim(r.stderr ~= "" and r.stderr or r.stdout), 0) end
+  local out = util.trim(r.stdout)
+  if out ~= "" then
+    local decoded = rex.json.decode(out)
+    if decoded ~= nil then return decoded end
+    return { output = out }
+  end
+  return { ok = true }
+end
+
+local function pick_run(cfg, title)
+  local runs = state.list_runs(cfg)
+  if #runs == 0 then
+    error("no workflow runs found", 0)
+  end
+  local items = {}
+  for _, entry in ipairs(runs) do
+    local st = entry.state
+    local detail = st.waiting_human and ("WAITING: " .. tostring(st.waiting_kind)) or st.stage
+    items[#items + 1] = {
+      id = entry.rdir,
+      title = st.run_id,
+      subtitle = (st.branch or "") .. " · " .. (st.clone_dir or ""),
+      detail = detail,
+      icon = st.waiting_human and "tag" or "branch",
+    }
+  end
+  local chosen, why = rex.ui.pick{
+    title = title or "Select workflow run",
+    placeholder = "Filter runs…",
+    items = items,
+  }
+  if not chosen then return nil, why end
+  return chosen
+end
+
+local function profile_items(cfg)
+  local items = {}
+  for _, name in ipairs(util.keys(cfg.profiles or {})) do
+    local p = cfg.profiles[name]
+    items[#items + 1] = {
+      id = name,
+      title = name,
+      subtitle = string.format("%s · %s%s", p.tool, p.model, p.effort and (" (" .. p.effort .. ")") or ""),
+      icon = "gear",
+    }
+  end
+  return items
+end
+
+local function url_decode(s)
+  return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+end
+
+local function resolve_block_pwd(ctx)
+  if not ctx or not ctx.block_id then return nil end
+  local ok, res = pcall(function()
+    return rex.block.call("com.superlogical.terminal", "pwd", { block_id = ctx.block_id })
+  end)
+  if not ok or type(res) ~= "table" or type(res.pwd) ~= "string" or res.pwd == "" then
+    return nil
+  end
+  local p = res.pwd
+  if p:sub(1, 7) == "file://" then
+    p = p:gsub("^file://[^/]*", "")
+    p = url_decode(p)
+  end
+  return util.normalize_path(p)
+end
+
+local function is_git_dir(dir)
+  if type(dir) ~= "string" or dir == "" then return false end
+  return util.file_exists(util.join_path(dir, ".git"))
+end
+
+local function scan_git_repos(cfg)
+  local roots = (cfg.settings and cfg.settings.scan_roots) or { "~/Documents" }
+  local seen = {}
+  local repos = {}
+  for _, root_raw in ipairs(roots) do
+    local root = util.expand_home(root_raw)
+    local r = rex.exec({
+      "find", root,
+      "-maxdepth", "3",
+      "-name", ".git",
+      "-not", "-path", "*/.worktrees/*",
+      "-not", "-path", "*/node_modules/*",
+    }, { timeout = 5 })
+    if r and r.ok then
+      for _, line in ipairs(util.split_lines(r.stdout)) do
+        local g = util.trim(line)
+        if g ~= "" then
+          local repo = util.dirname(g)
+          local base = util.basename(repo)
+          if repo ~= "" and not seen[repo] and base:sub(1, 1) ~= "." then
+            seen[repo] = true
+            repos[#repos + 1] = repo
+          end
+        end
+      end
+    end
+  end
+  table.sort(repos, function(a, b)
+    return util.basename(a):lower() < util.basename(b):lower()
+  end)
+  return repos
+end
+
+local function pick_repo_or_dir(cfg, ctx, args)
+  local default_pwd = nil
+  if args.cwd and util.trim(args.cwd) ~= "" then
+    default_pwd = util.normalize_path(util.expand_home(util.trim(args.cwd)))
+  else
+    default_pwd = resolve_block_pwd(ctx)
+  end
+
+  local items = {}
+  local seen = {}
+  if default_pwd and default_pwd ~= "" then
+    seen[default_pwd] = true
+    local git_here = is_git_dir(default_pwd)
+    items[#items + 1] = {
+      id = default_pwd,
+      title = util.basename(default_pwd) .. "  (default)",
+      subtitle = default_pwd,
+      detail = git_here and "current · git" or "current · discuss only",
+      icon = git_here and "branch" or "document",
+    }
+  end
+
+  items[#items + 1] = {
+    id = "__empty__",
+    title = "Empty workspace (no directory · discuss only)",
+    subtitle = "Creates a blank folder under ~/.aiworkflow/_scratch/<topic>",
+    detail = "empty · discuss",
+    icon = "plus",
+  }
+
+  for _, repo in ipairs(scan_git_repos(cfg)) do
+    if not seen[repo] then
+      seen[repo] = true
+      items[#items + 1] = {
+        id = repo,
+        title = util.basename(repo),
+        subtitle = repo,
+        detail = "git",
+        icon = "branch",
+      }
+    end
+  end
+
+  -- Always require explicit Enter to confirm (never auto-skip!), allow typing any custom path.
+  local picked = rex.ui.pick{
+    title = "Select project or directory (Enter = confirm default)",
+    placeholder = "Filter git repos or type any path (non-git = discuss only)…",
+    items = items,
+    allow_other = true,
+  }
+  if not picked then return nil end
+  if type(picked) == "table" then picked = picked.text end
+  picked = util.trim(picked or "")
+  if picked == "" or picked == "__empty__" then return "__empty__" end
+  return util.normalize_path(util.expand_home(picked))
+end
+
+-- ---------- Actions ----------
+
+local function do_wf_new(ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+
+  local repo = args.repo
+  if not repo or util.trim(repo) == "" then
+    repo = pick_repo_or_dir(cfg, ctx, args)
+  elseif util.trim(repo) ~= "__empty__" then
+    repo = util.normalize_path(util.expand_home(util.trim(repo)))
+  end
+  if not repo or repo == "" then return end
+
+  local create_dir = false
+  local is_empty = (repo == "__empty__")
+  if not is_empty then
+    local dchk = rex.exec({ "test", "-d", repo })
+    if not dchk or not dchk.ok then
+      local confirm = rex.ui.pick{
+        title = "Directory does not exist: " .. repo,
+        items = {
+          { id = "create", title = "Create empty directory & start discussion", icon = "plus" },
+          { id = "cancel", title = "Cancel", icon = "clock" },
+        },
+      }
+      if confirm ~= "create" then return end
+      create_dir = true
+    end
+  end
+
+  local git_mode = (not is_empty) and (not create_dir) and is_git_dir(repo)
+
+  local work_raw = args.work or rex.ui.input{
+    title = git_mode and "Work name (Chinese or English)" or "Discussion topic (Chinese or English)",
+    placeholder = git_mode and "e.g. 日报优化 or add-export" or "e.g. 架构设计 or auth-design",
+  }
+  if not work_raw or util.trim(work_raw) == "" then return end
+  local work = util.slugify(work_raw)
+  if work == "" then
+    error("invalid work name: please include letters, numbers, or Chinese characters", 0)
+  end
+
+  -- Skip Step 3 (goal summary) & Step 4 (agent picker) by default:
+  -- enter the discussion TUI immediately using cfg.roles.discuss.profile (claude_opus).
+  local goal = args.goal or ""
+  local discuss_profile = args.discuss_profile
+
+  local res = run_wf({
+    cmd = "new",
+    repo_root = REPO_ROOT,
+    repo = repo,
+    work = util.trim(work),
+    goal = util.trim(goal),
+    as_is = args.as_is == true,
+    create_dir = create_dir,
+    discuss_profile = discuss_profile,
+    caller_session_id = ctx and ctx.session_id or nil,
+  }, false)
+
+  if res and res.session_id and ctx and (ctx.origin == "palette" or ctx.origin == "key") then
+    pcall(function() rex.client.queue("session.select", { session_id = res.session_id }) end)
+  end
+  return res
+end
+
+local function do_wf_status(ctx, _args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = pick_run(cfg, "Workflow Runs (Esc to close)")
+  if not rdir then return end
+  local st = state.load(rdir)
+  if not st then error("failed to load state", 0) end
+  if st.session_id and ctx and (ctx.origin == "palette" or ctx.origin == "key") then
+    pcall(function() rex.client.queue("session.select", { session_id = st.session_id }) end)
+  end
+  return { status = state.format_status(st), state = st }
+end
+
+local function do_wf_board(ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = (args and args.run_dir) or pick_run(cfg, "Select run to open Progress Board")
+  if not rdir then return end
+  local st = state.load(rdir)
+  if not st then error("failed to load state", 0) end
+  local res = run_wf({
+    cmd = "board",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    open = true,
+  }, false)
+  if st.session_id and ctx and (ctx.origin == "palette" or ctx.origin == "key") then
+    pcall(function() rex.client.queue("session.select", { session_id = st.session_id }) end)
+  end
+  return res
+end
+
+local function do_wf_approve_plan(_ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = args.run_dir or pick_run(cfg, "Select run to approve plan")
+  if not rdir then return end
+
+  local st = state.load(rdir)
+  if not st then error("cannot load state", 0) end
+  if #(st.task_order or {}) == 0 then
+    -- Auto-load 02-plan.json or plan.json from run_dir if already generated during Discuss!
+    local c1 = util.join_path(rdir, "02-plan.json")
+    local c2 = util.join_path(rdir, "plan.json")
+    local auto_plan = util.file_exists(c1) and c1 or (util.file_exists(c2) and c2 or nil)
+    if auto_plan then
+      run_wf({
+        cmd = "load-plan",
+        repo_root = REPO_ROOT,
+        run_dir = rdir,
+        plan_path = auto_plan,
+      }, false)
+      st = state.load(rdir)
+    end
+  end
+  if not st or #(st.task_order or {}) == 0 then
+    error("no tasks loaded yet; generate 02-plan.json (or run wf load-plan) first", 0)
+  end
+
+  local items = {}
+  for _, tid in ipairs(st.task_order) do
+    local t = st.tasks[tid]
+    items[#items + 1] = {
+      id = tid,
+      title = string.format("%s · %s", tid, t.title or ""),
+      subtitle = string.format("%s | deps=%s | owns=%s", t.complexity or "-", table.concat(t.depends_on or {}, ","), table.concat(t.owns or {}, ",")),
+      detail = t.status,
+      selected = true,
+    }
+  end
+  local picked = rex.ui.pick{
+    title = "Confirm tasks to dispatch (Cmd+Return)",
+    multiple = true,
+    confirm = "Approve & Dispatch",
+    items = items,
+  }
+  if not picked then return end
+
+  run_wf({
+    cmd = "approve-plan",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    approved_tasks = picked,
+  }, false)
+
+  local dlog = util.join_path(rdir, "daemon.log")
+  return run_wf({
+    cmd = "daemon",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+  }, true, dlog, st.session_id)
+end
+
+local function do_wf_override(_ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = args.run_dir or pick_run(cfg, "Select run to override role model")
+  if not rdir then return end
+
+  local st = state.load(rdir)
+  local role = args.role
+  if not role then
+    local cur_cond = (st and st.overrides and st.overrides.discuss) or (cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
+    local ritems = {
+      {
+        id = "conductor",
+        title = "conductor (指挥 · 全套移交)",
+        subtitle = "统一接管 讨论 + 分拆 + 审查裁决 + 汇总，打包交接记忆/文档并接管在跑任务 (当前: " .. cur_cond .. ")",
+        icon = "star",
+      },
+    }
+    for _, rname in ipairs(util.keys(cfg.roles)) do
+      local r = cfg.roles[rname]
+      local eff = (st and st.overrides and st.overrides[rname]) or r.profile
+      ritems[#ritems + 1] = {
+        id = rname,
+        title = rname,
+        subtitle = (r.label or "") .. " (current: " .. eff .. ")",
+        icon = "tag",
+      }
+    end
+    role = rex.ui.pick{ title = "Pick role to override", items = ritems }
+    if not role then return end
+  end
+
+  local profile = args.profile
+  if not profile then
+    local items
+    if role == "conductor" or role == "discuss" then
+      -- Put discuss fallback chain (starting with agy_carbon!) at the top for 1-Enter handover
+      items = {}
+      local seen = {}
+      local cur = (st and st.overrides and st.overrides.discuss) or (cfg.roles.discuss and cfg.roles.discuss.profile)
+      for idx, fb in ipairs((cfg.roles.discuss and cfg.roles.discuss.fallback) or {}) do
+        local p = cfg.profiles[fb]
+        if p and not seen[fb] then
+          seen[fb] = true
+          items[#items + 1] = {
+            id = fb,
+            title = fb,
+            subtitle = string.format("%s · %s%s", p.tool, p.model, p.effort and (" (" .. p.effort .. ")") or ""),
+            detail = (fb == cur) and "current" or ((idx == 1) and "backup #1" or "backup"),
+            icon = (idx == 1) and "star" or "gear",
+          }
+        end
+      end
+      for _, name in ipairs(util.keys(cfg.profiles or {})) do
+        if not seen[name] then
+          seen[name] = true
+          local p = cfg.profiles[name]
+          items[#items + 1] = {
+            id = name,
+            title = name,
+            subtitle = string.format("%s · %s%s", p.tool, p.model, p.effort and (" (" .. p.effort .. ")") or ""),
+            detail = (name == cur) and "current" or nil,
+            icon = "gear",
+          }
+        end
+      end
+    else
+      items = profile_items(cfg)
+    end
+    profile = rex.ui.pick{
+      title = "Pick profile for role: " .. role,
+      items = items,
+    }
+    if not profile then return end
+  end
+
+  return run_wf({
+    cmd = "override",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    role = role,
+    profile = profile,
+  }, false)
+end
+
+local function do_wf_resolve_gate(_ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = args.run_dir or pick_run(cfg, "Select waiting run")
+  if not rdir then return end
+  local st = state.load(rdir)
+  if not st then error("cannot load state", 0) end
+
+  local items
+  if st.conductor_paused then
+    -- Conductor quota lock active: do NOT offer conductor switch; highlight Resume Conductor first!
+    items = {
+      { id = "resume_conductor", title = "Resume Conductor (quota recovered)", subtitle = "Write consolidated worker report & process queued subtasks", icon = "star" },
+      { id = "abort", title = "Abort run", icon = "clock" },
+    }
+  else
+    items = {
+      { id = "retry", title = "Retry headless (resume/fresh)", icon = "terminal" },
+      { id = "escalate", title = "Escalate to interactive TUI pane", icon = "person" },
+      { id = "fallback", title = "Switch worker profile / use fallback", icon = "gear" },
+      { id = "skip", title = "Skip waiting task & continue", icon = "tag" },
+      { id = "unfreeze", title = "Unfreeze dispatch (after CR)", icon = "branch" },
+      { id = "pause_conductor", title = "Pause: Conductor Quota Exhausted", subtitle = "Stop new dispatches, let active workers finish & lock conductor switch", icon = "clock" },
+      { id = "abort", title = "Abort run", icon = "clock" },
+    }
+  end
+
+  local choice = rex.ui.pick{
+    title = string.format("[%s] %s", tostring(st.waiting_kind or "gate"), tostring(st.waiting_reason or "Choose action")),
+    items = items,
+  }
+  if not choice then return end
+
+  if choice == "fallback" then
+    local prof = rex.ui.pick{
+      title = "Pick replacement profile",
+      items = profile_items(cfg),
+    }
+    if not prof then return end
+    return run_wf({
+      cmd = "resolve",
+      repo_root = REPO_ROOT,
+      run_dir = rdir,
+      action = "fallback",
+      profile = prof,
+    }, false)
+  end
+
+  return run_wf({
+    cmd = "resolve",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    action = choice,
+  }, false)
+end
+
+local function do_wf_cr(_ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = args.run_dir or pick_run(cfg, "Select run for Change Request")
+  if not rdir then return end
+  local reason = rex.ui.input{
+    title = "Describe requirement change",
+    placeholder = "What changed and why?",
+  }
+  if not reason or util.trim(reason) == "" then return end
+  local impacted = rex.ui.input{
+    title = "Impacted task IDs (comma-separated, optional)",
+    placeholder = "e.g. T2,T3",
+  }
+  return run_wf({
+    cmd = "cr",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    reason = util.trim(reason),
+    impacted = impacted or "",
+  }, false)
+end
+
+local function do_wf_resume_daemon(_ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = args.run_dir or pick_run(cfg, "Select run to resume daemon")
+  if not rdir then return end
+  local st = state.load(rdir)
+  local dlog = util.join_path(rdir, "daemon.log")
+  return run_wf({
+    cmd = "daemon",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+  }, true, dlog, st and st.session_id or nil)
+end
+
+local function prompt_cleanup_for_run(rdir, st, title)
+  local choice = rex.ui.pick{
+    title = title or string.format("Clean up completed run %s?", tostring(st and st.run_id or rdir)),
+    items = {
+      { id = "all", title = "Delete clone + worktrees + cache logs", subtitle = "Removes ~/aiw/... and ~/.aiworkflow/... (keeps origin repo & branch)", icon = "tag" },
+      { id = "clone", title = "Delete clone + worktrees only (keep cache logs)", subtitle = "Frees code disk space; retains state & audit logs", icon = "document" },
+      { id = "keep", title = "Keep everything for now", icon = "clock" },
+    },
+  }
+  if not choice or choice == "keep" then
+    return { ok = true, cleaned = false }
+  end
+  return run_wf({
+    cmd = "cleanup",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    mode = choice,
+  }, false)
+end
+
+local function do_wf_push_back(_ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = args.run_dir or pick_run(cfg, "Select run to push back")
+  if not rdir then return end
+  local pushed = run_wf({
+    cmd = "push-back",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    skip_prompt = true,
+  }, false)
+  local st = state.load(rdir)
+  local cleanup_res = prompt_cleanup_for_run(
+    rdir,
+    st,
+    string.format("Pushed %s to origin — clean up files?", tostring(pushed and pushed.branch or (st and st.branch) or "branch"))
+  )
+  return { push = pushed, cleanup = cleanup_res }
+end
+
+local function do_wf_cleanup(_ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = args.run_dir
+  if not rdir then
+    local runs = state.list_runs(cfg)
+    local items = {}
+    for _, entry in ipairs(runs) do
+      local st = entry.state
+      if st.stage == "done" or st.stage == "aborted" then
+        items[#items + 1] = {
+          id = entry.rdir,
+          title = st.run_id,
+          subtitle = (st.branch or "(discuss-only)") .. " · " .. (st.clone_dir or "(no clone)"),
+          detail = st.stage,
+          icon = "branch",
+        }
+      end
+    end
+    if #items == 0 then
+      error("no completed or aborted v2 runs to clean up", 0)
+    end
+    rdir = rex.ui.pick{
+      title = "Select completed run to clean up",
+      placeholder = "Filter completed runs…",
+      items = items,
+    }
+  end
+  if not rdir then return end
+  local st = state.load(rdir)
+  if not st then error("cannot load state", 0) end
+  return prompt_cleanup_for_run(rdir, st)
+end
+
+local function do_wf_discard(_ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = args.run_dir or pick_run(cfg, "Select run to ABORT & DISCARD")
+  if not rdir then return end
+  local st = state.load(rdir)
+  if not st then error("cannot load state", 0) end
+
+  -- Safety: put Cancel FIRST so accidental Enter never deletes a run!
+  local confirm = rex.ui.pick{
+    title = string.format("Discard %s? Unpushed changes will be deleted", st.run_id),
+    items = {
+      { id = "cancel", title = "Cancel (keep run)", icon = "clock" },
+      { id = "discard_all", title = "Abort, delete ~/aiw & ~/.aiworkflow dirs, and close workspace", subtitle = "Original repository is untouched", icon = "tag" },
+      { id = "discard_keep_session", title = "Abort & delete files only (keep workspace open)", icon = "document" },
+    },
+  }
+  if not confirm or confirm == "cancel" then
+    return { ok = true, cancelled = true }
+  end
+  return run_wf({
+    cmd = "discard",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    close_session = (confirm == "discard_all"),
+  }, false)
+end
+
+local function do_wf_gate_alert(ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = args and args.run_dir
+  if not rdir or util.trim(rdir) == "" then error("missing run_dir", 0) end
+  local st = state.load(rdir)
+  if not st then return { ok = false, reason = "no_state" } end
+
+  local title
+  local items = {}
+  if st.conductor_paused then
+    title = string.format("⏸ %s · 指挥模型额度耗尽（已安全软停机）", tostring(st.run_id))
+    items[#items + 1] = {
+      id = "resume_conductor",
+      title = "额度已恢复 → 立即恢复指挥并继续推进",
+      subtitle = tostring(st.freeze_reason or ""),
+      icon = "star",
+    }
+    items[#items + 1] = {
+      id = "jump",
+      title = "跳转到该项目工作区查看进度看板",
+      icon = "terminal",
+    }
+    items[#items + 1] = {
+      id = "later",
+      title = "稍后处理（保持当前保护现场）",
+      icon = "clock",
+    }
+  elseif st.stage == "done" then
+    title = string.format("✓ %s · 已全部完成并推回原仓库 (%s)", tostring(st.run_id), tostring(st.branch or "-"))
+    items[#items + 1] = { id = "cleanup", title = "清理临时工作目录 (~/aiw / ~/.aiworkflow)…", icon = "tag" }
+    items[#items + 1] = { id = "jump", title = "跳转到该项目工作区", icon = "terminal" }
+    items[#items + 1] = { id = "later", title = "知道了（保留现场）", icon = "clock" }
+  else
+    title = string.format("⚠ %s · 需你拍板 [%s]: %s", tostring(st.run_id), tostring(st.waiting_kind or "gate"), tostring(st.waiting_reason or "请选择处理动作"))
+    local cur_cond = (st.overrides and st.overrides.discuss) or (cfg.roles and cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
+    items[#items + 1] = {
+      id = "reopen_discuss",
+      title = "拉起指挥对话窗 (" .. tostring(cur_cond) .. ") 由指挥向你汇报并代办",
+      subtitle = "适合原 Discuss 窗口已关闭或未响应时一键恢复指挥",
+      icon = "person",
+    }
+    items[#items + 1] = {
+      id = "resolve_gate",
+      title = "直接处理该暂停闸门（重试 / 切备用模型 / 解冻 / 转交互 / 跳过）…",
+      icon = "gear",
+    }
+    items[#items + 1] = { id = "jump", title = "跳转到该项目工作区查看现场", icon = "terminal" }
+    items[#items + 1] = { id = "later", title = "稍后处理", icon = "clock" }
+  end
+
+  local choice = rex.ui.pick{ title = title, items = items }
+  if not choice or choice == "later" then return { ok = true, deferred = true } end
+  if choice == "jump" then
+    if st.session_id then
+      local rexc = require("rex_compat")
+      pcall(rexc.focus_session_on_clients, st.session_id, st.discuss_window_id)
+    end
+    return { ok = true, jumped = true }
+  elseif choice == "resume_conductor" then
+    return run_wf({ cmd = "resolve", repo_root = REPO_ROOT, run_dir = rdir, action = "resume_conductor" }, false)
+  elseif choice == "cleanup" then
+    return prompt_cleanup_for_run(rdir, st)
+  elseif choice == "reopen_discuss" then
+    local cur_cond = (st.overrides and st.overrides.discuss) or (cfg.roles and cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
+    return run_wf({ cmd = "override", repo_root = REPO_ROOT, run_dir = rdir, role = "conductor", profile = cur_cond, reopen_discuss = true }, false)
+  elseif choice == "resolve_gate" then
+    return do_wf_resolve_gate(ctx, { run_dir = rdir })
+  end
+  return { ok = true }
+end
+
+local function do_wf_acceptance_prompt(_ctx, args)
+  local rdir = args.run_dir
+  if not rdir or util.trim(rdir) == "" then error("missing run_dir", 0) end
+  local st = state.load(rdir)
+  if not st then error("cannot load state: " .. rdir, 0) end
+  local choice = rex.ui.pick{
+    title = string.format("%s finished — accept, push & clean up?", st.run_id),
+    items = {
+      { id = "push_clean_all", title = "Push branch back & delete clone + cache", subtitle = "Creates local branch " .. tostring(st.branch) .. " in origin repo", icon = "link" },
+      { id = "push_clean_clone", title = "Push branch back & delete clone only", subtitle = "Keeps ~/.aiworkflow audit logs", icon = "document" },
+      { id = "push_keep", title = "Push branch back & keep files", icon = "branch" },
+      { id = "later", title = "Review summary first (decide later)", icon = "clock" },
+    },
+  }
+  if not choice or choice == "later" then return { ok = true, deferred = true } end
+  local pushed = run_wf({
+    cmd = "push-back",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    skip_prompt = true,
+  }, false)
+  if choice == "push_clean_all" then
+    return { push = pushed, cleanup = run_wf({ cmd = "cleanup", repo_root = REPO_ROOT, run_dir = rdir, mode = "all" }, false) }
+  elseif choice == "push_clean_clone" then
+    return { push = pushed, cleanup = run_wf({ cmd = "cleanup", repo_root = REPO_ROOT, run_dir = rdir, mode = "clone" }, false) }
+  end
+  return { push = pushed, cleanup = { ok = true, cleaned = false } }
+end
+
+rex.action{
+  name = "wf_new",
+  title = "Workflow: New Requirement…",
+  description = "Create a new oh-my-aiworkflow v2 run in its own Rex session",
+  category = "Workflow",
+  keywords = "ai workflow requirement new intake",
+  args = {
+    repo = "string?",
+    cwd = "string?",
+    work = "string?",
+    goal = "string?",
+    as_is = "boolean?",
+    discuss_profile = "string?",
+  },
+  run = do_wf_new,
+}
+
+rex.action{
+  name = "wf_status",
+  title = "Workflow: Show Runs Status…",
+  category = "Workflow",
+  keywords = "ai workflow status dashboard",
+  run = do_wf_status,
+}
+
+rex.action{
+  name = "wf_board",
+  title = "Workflow: Open Progress Board…",
+  description = "Open (or focus) the live auto-refreshing progress split-pane below Discuss",
+  category = "Workflow",
+  keywords = "ai workflow board progress dashboard split live",
+  args = { run_dir = "string?" },
+  run = do_wf_board,
+}
+
+rex.action{
+  name = "wf_approve_plan",
+  title = "Workflow: Approve Plan & Dispatch…",
+  category = "Workflow",
+  keywords = "ai workflow approve plan dispatch",
+  args = { run_dir = "string?" },
+  run = do_wf_approve_plan,
+}
+
+rex.action{
+  name = "wf_override",
+  title = "Workflow: Override Model for Role…",
+  description = "Switch which tool/model/effort handles any role for the selected run (for discuss, replaces the active Discuss tab)",
+  category = "Workflow",
+  keywords = "ai workflow model override quota switch",
+  args = { run_dir = "string?", role = "string?", profile = "string?" },
+  run = do_wf_override,
+}
+
+rex.action{
+  name = "wf_resolve_gate",
+  title = "Workflow: Resolve Waiting Gate…",
+  description = "Respond to quota exhaustion, thrashing, max-rounds, conflict, or spec-change gate",
+  category = "Workflow",
+  keywords = "ai workflow gate quota blocked retry escalate",
+  args = { run_dir = "string?" },
+  run = do_wf_resolve_gate,
+}
+
+rex.action{
+  name = "wf_cr",
+  title = "Workflow: Submit Change Request (CR)…",
+  description = "Freeze new dispatches and log a spec/plan change request",
+  category = "Workflow",
+  keywords = "ai workflow change request spec cr freeze",
+  args = { run_dir = "string?" },
+  run = do_wf_cr,
+}
+
+rex.action{
+  name = "wf_resume_daemon",
+  title = "Workflow: Resume Orchestrator Daemon…",
+  category = "Workflow",
+  keywords = "ai workflow daemon resume watch",
+  args = { run_dir = "string?" },
+  run = do_wf_resume_daemon,
+}
+
+rex.action{
+  name = "wf_push_back",
+  title = "Workflow: Accept & Push Branch Back to Origin…",
+  description = "Push the completed demand branch back to the local origin repo without touching its checked-out branch",
+  category = "Workflow",
+  keywords = "ai workflow accept push merge finish",
+  args = { run_dir = "string?" },
+  run = do_wf_push_back,
+}
+
+rex.action{
+  name = "wf_cleanup",
+  title = "Workflow: Cleanup Completed Run…",
+  description = "Delete clone, worktrees, and optionally cache logs for a done or aborted run",
+  category = "Workflow",
+  keywords = "ai workflow cleanup delete remove done",
+  args = { run_dir = "string?" },
+  run = do_wf_cleanup,
+}
+
+rex.action{
+  name = "wf_discard",
+  title = "Workflow: Abort & Discard Run…",
+  description = "Immediately stop daemon, delete clone/worktrees/cache, and close the run's Rex workspace",
+  category = "Workflow",
+  keywords = "ai workflow abort discard cancel delete kill",
+  args = { run_dir = "string?", close_session = "boolean?" },
+  run = do_wf_discard,
+}
+
+rex.action{
+  name = "wf_cleanup_prompt",
+  title = "Workflow: Cleanup Prompt…",
+  category = "Workflow",
+  keywords = "ai workflow cleanup prompt",
+  args = { run_dir = "string" },
+  run = function(_ctx, args)
+    local st = state.load(args.run_dir)
+    if not st then error("cannot load state: " .. args.run_dir, 0) end
+    return prompt_cleanup_for_run(args.run_dir, st)
+  end,
+}
+
+rex.action{
+  name = "wf_acceptance_prompt",
+  title = "Workflow: Acceptance Prompt…",
+  category = "Workflow",
+  keywords = "ai workflow acceptance prompt",
+  args = { run_dir = "string" },
+  run = do_wf_acceptance_prompt,
+}
+
+rex.action{
+  name = "wf_gate_alert",
+  title = "Workflow: Proactive Gate Alert…",
+  description = "Fallback cross-device alert when a run pauses and the interactive Discuss conductor is paused or closed",
+  category = "Workflow",
+  keywords = "ai workflow gate alert notify",
+  args = { run_dir = "string" },
+  run = do_wf_gate_alert,
+}
+
+rex.action{
+  name = "wf_menu",
+  title = "Workflow: Open Menu…",
+  description = "Show all oh-my-aiworkflow v2 actions in the command palette",
+  category = "Workflow",
+  keywords = "ai workflow menu",
+  args = { cwd = "string?" },
+  run = function(ctx, args)
+    local choice = rex.ui.pick{
+      title = "oh-my-aiworkflow",
+      placeholder = "Choose workflow action…",
+      items = {
+        { id = "new", title = "New Requirement…", subtitle = "Pick repo (non-git = discuss only), open session & TUI", icon = "plus" },
+        { id = "board", title = "Open Progress Board…", subtitle = "Open live progress box split-pane below Discuss", icon = "terminal" },
+        { id = "status", title = "Show Runs Status…", subtitle = "Pick a run & jump to its session", icon = "document" },
+        { id = "approve", title = "Approve Plan & Dispatch…", subtitle = "Confirm tasks & start daemon", icon = "branch" },
+        { id = "override", title = "Override Model for Role…", subtitle = "Switch model for any role (for discuss, replaces Discuss window)", icon = "gear" },
+        { id = "gate", title = "Resolve Waiting Gate…", subtitle = "Retry, escalate to TUI, fallback, skip, unfreeze", icon = "tag" },
+        { id = "cr", title = "Submit Change Request (CR)…", subtitle = "Freeze new dispatches & log spec change", icon = "code" },
+        { id = "resume", title = "Resume Orchestrator Daemon…", subtitle = "Restart background event loop", icon = "terminal" },
+        { id = "push", title = "Accept & Push Branch Back…", subtitle = "Push demand branch to local origin & prompt cleanup", icon = "link" },
+        { id = "cleanup", title = "Cleanup Completed Run…", subtitle = "Delete clone, worktrees, and/or cache logs", icon = "clock" },
+        { id = "discard", title = "Abort & Discard Run…", subtitle = "Stop daemon, wipe ~/aiw + ~/.aiworkflow dirs & close workspace", icon = "tag" },
+      },
+    }
+    if not choice then return end
+    if choice == "new" then return do_wf_new(ctx, { cwd = args.cwd })
+    elseif choice == "board" then return do_wf_board(ctx, {})
+    elseif choice == "status" then return do_wf_status(ctx, {})
+    elseif choice == "approve" then return do_wf_approve_plan(ctx, {})
+    elseif choice == "override" then return do_wf_override(ctx, {})
+    elseif choice == "gate" then return do_wf_resolve_gate(ctx, {})
+    elseif choice == "cr" then return do_wf_cr(ctx, {})
+    elseif choice == "resume" then return do_wf_resume_daemon(ctx, {})
+    elseif choice == "push" then return do_wf_push_back(ctx, {})
+    elseif choice == "cleanup" then return do_wf_cleanup(ctx, {})
+    elseif choice == "discard" then return do_wf_discard(ctx, {})
+    end
+  end,
+}
+
+-- No global shortcut bound by default; launch via `wf` / `wf menu` / `rex do wf_menu`
+-- or Command Palette (Cmd+Shift+P -> "Workflow").

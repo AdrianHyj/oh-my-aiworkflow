@@ -1,0 +1,35 @@
+#!/bin/sh
+# wf: CLI wrapper for oh-my-aiworkflow v2 (Rex Lua orchestrator)
+set -eu
+
+SCRIPT_PATH="$0"
+while [ -L "$SCRIPT_PATH" ]; do
+  LINK_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)
+  TARGET=$(readlink "$SCRIPT_PATH")
+  case "$TARGET" in
+    /*) SCRIPT_PATH="$TARGET" ;;
+    *) SCRIPT_PATH="$LINK_DIR/$TARGET" ;;
+  esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+MAIN_LUA="$REPO_ROOT/lua/main.lua"
+
+if [ $# -eq 0 ]; then
+  exec rex do wf_menu cwd="$PWD"
+fi
+
+cmd="$1"
+shift
+
+case "$cmd" in
+  menu)
+    exec rex do wf_menu cwd="$PWD" "$@"
+    ;;
+  watch|daemon)
+    exec rex do "$MAIN_LUA" cmd="$cmd" repo_root="$REPO_ROOT" "$@"
+    ;;
+  *)
+    exec rex do "$MAIN_LUA" cmd="$cmd" repo_root="$REPO_ROOT" "$@"
+    ;;
+esac
