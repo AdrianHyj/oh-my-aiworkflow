@@ -1034,6 +1034,11 @@ end
 
 function M.watch(cfg, rdir, opts)
   opts = opts or {}
+  local ok_dir, real_or_err = handoff.check_run_dir_in_cache_root(cfg, rdir)
+  if not ok_dir then
+    return nil, real_or_err
+  end
+  rdir = real_or_err
   local interval = math.max(1, tonumber(opts.interval) or 2)
   local block_id = (opts.block_id and opts.block_id ~= "") and opts.block_id or nil
   local max_ticks = tonumber(opts.max_ticks)
@@ -1058,7 +1063,10 @@ function M.watch(cfg, rdir, opts)
     end
 
     -- Mutual liveness watchdog: if `wf_daemon` ever died unexpectedly during active execution, auto-resurrect it!
-    if (tick_num % 3 == 0)
+    -- Enabled by default in production; disabled only when cfg.settings.board_auto_start_daemon == false.
+    local allow_auto_start_daemon = not (cfg and cfg.settings and cfg.settings.board_auto_start_daemon == false)
+    if allow_auto_start_daemon
+      and (tick_num % 3 == 0)
       and cfg and cfg._repo_root
       and st.is_git ~= false
       and st.cloned == true
@@ -1066,7 +1074,7 @@ function M.watch(cfg, rdir, opts)
       and not st.waiting_human
       and not st.conductor_paused
     then
-      pcall(handoff.ensure_daemon_alive, cfg._repo_root, rdir, st)
+      pcall(handoff.ensure_daemon_alive, cfg._repo_root, rdir, st, cfg)
     end
 
     local cols, rows = 109, 16
@@ -1111,29 +1119,33 @@ function M.watch(cfg, rdir, opts)
     buf[#buf + 1] = "\27[J"
 
     -- Emit native Rex desktop / iOS push notification (OSC 777) on new waiting gates or completion!
+    -- Preserves existing behavior by default; disabled only when cfg.settings.board_desktop_notifications == false.
+    local allow_desktop_notify = not (cfg and cfg.settings and cfg.settings.board_desktop_notifications == false)
     local cur_sig = nil
     local n_title, n_body = nil, nil
-    if st.stage == "done" then
-      cur_sig = "done:" .. tostring(st.branch or "")
-      n_title = tostring(st.work or st.run_id) .. " · 已全部完成"
-      n_body = "分支 " .. tostring(st.branch or "-") .. " 已推回原仓库，指挥已完成验收汇报"
-    elseif st.waiting_human then
-      cur_sig = "wait:" .. tostring(st.waiting_kind) .. ":" .. tostring(st.waiting_reason or ""):sub(1, 48)
-      if st.waiting_kind == "acceptance" then
-        n_title = tostring(st.work or st.run_id) .. " · 待你验收"
-        n_body = "全部子任务已完成并生成汇总报告，请回 Discuss 回复指挥"
-      else
-        n_title = tostring(st.work or st.run_id) .. " · 需你拍板 (" .. tostring(st.waiting_kind) .. ")"
-        n_body = osc777_clean(st.waiting_reason or "指挥正在 Discuss 等你回复")
+    if allow_desktop_notify then
+      if st.stage == "done" then
+        cur_sig = "done:" .. tostring(st.branch or "")
+        n_title = tostring(st.work or st.run_id) .. " · 已全部完成"
+        n_body = "分支 " .. tostring(st.branch or "-") .. " 已推回原仓库，指挥已完成验收汇报"
+      elseif st.waiting_human then
+        cur_sig = "wait:" .. tostring(st.waiting_kind) .. ":" .. tostring(st.waiting_reason or ""):sub(1, 48)
+        if st.waiting_kind == "acceptance" then
+          n_title = tostring(st.work or st.run_id) .. " · 待你验收"
+          n_body = "全部子任务已完成并生成汇总报告，请回 Discuss 回复指挥"
+        else
+          n_title = tostring(st.work or st.run_id) .. " · 需你拍板 (" .. tostring(st.waiting_kind) .. ")"
+          n_body = osc777_clean(st.waiting_reason or "指挥正在 Discuss 等你回复")
+        end
       end
-    end
-    if cur_sig and cur_sig ~= last_desktop_sig then
-      if tick_num > 1 or st.waiting_human then
-        buf[#buf + 1] = string.format("\27]777;notify;%s;%s\7", osc777_clean(n_title), osc777_clean(n_body))
+      if cur_sig and cur_sig ~= last_desktop_sig then
+        if tick_num > 1 or st.waiting_human then
+          buf[#buf + 1] = string.format("\27]777;notify;%s;%s\7", osc777_clean(n_title), osc777_clean(n_body))
+        end
+        last_desktop_sig = cur_sig
+      elseif not cur_sig then
+        last_desktop_sig = nil
       end
-      last_desktop_sig = cur_sig
-    elseif not cur_sig then
-      last_desktop_sig = nil
     end
 
     io.write(table.concat(buf))

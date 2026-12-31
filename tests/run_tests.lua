@@ -6,8 +6,9 @@ if script_path:sub(1, 1) == "@" then script_path = script_path:sub(2) end
 local tests_dir = script_path:match("^(.*)/[^/]+$") or "."
 local REPO_ROOT = tests_dir:match("^(.*)/[^/]+$") or tests_dir
 
-package.path = REPO_ROOT .. "/lua/?.lua;" .. package.path
+package.path = REPO_ROOT .. "/lua/?.lua;" .. REPO_ROOT .. "/tests/lib/?.lua;" .. package.path
 
+local H = require("harness")
 local util = require("util")
 local config = require("config")
 local state = require("state")
@@ -18,36 +19,15 @@ local verify = require("verify")
 local board = require("board")
 local stream_view = require("stream_view")
 
-local passed = 0
-local failed = 0
-local errors = {}
-
-local function test(name, fn)
-  local ok, err = pcall(fn)
-  if ok then
-    passed = passed + 1
-    print("PASS  " .. name)
-  else
-    failed = failed + 1
-    errors[#errors + 1] = name .. ": " .. tostring(err)
-    print("FAIL  " .. name .. " -> " .. tostring(err))
-  end
+if rex.args and rex.args.only then
+  H.set_filter(rex.args.only)
 end
 
-local function assert_eq(a, b, msg)
-  if a ~= b then
-    error(string.format("%s: expected %s, got %s", msg or "assert_eq", tostring(b), tostring(a)), 2)
-  end
-end
+local test = H.test
+local assert_eq = H.assert_eq
+local assert_true = H.assert_true
 
-local function assert_true(v, msg)
-  if not v then
-    error(msg or "expected truthy value", 2)
-  end
-end
-
-local tmp_root = "/Users/adrian/.gemini/antigravity-cli/brain/dac8dcdc-f7c1-4d2a-948e-8baf8cfd9653/scratch/wf-v2-tests-" .. tostring(os.time())
-util.mkdir_p(tmp_root)
+local tmp_root = H.tmpdir("wf-v2-tests")
 
 local cfg, cerr = config.load_models(REPO_ROOT)
 assert_true(cfg ~= nil, "load_models failed: " .. tostring(cerr))
@@ -520,11 +500,29 @@ test("stream_view formats live actions and agent.parse_output decodes stream-jso
   assert_eq(stream_view.latest_action_from_log(log_f, "/repo"), "执行: pytest tests/test_cli.py", "board reads latest live action from stream-json log")
 end)
 
--- Clean up temp dir
-rex.exec({ "rm", "-rf", tmp_root })
+-- 16. Syntax check across all Lua files in lua/, rex/, and tests/
+test("syntax: all lua/ rex/ tests/ files pass loadfile", function()
+  local ok_syn, count, fails = H.check_syntax()
+  assert_true(count >= 10, "expected >= 10 .lua files checked, got " .. tostring(count))
+  assert_true(ok_syn, "Lua syntax errors:\n- " .. table.concat(fails, "\n- "))
+end)
 
-print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
-if failed > 0 then
-  error("Test failures:\n- " .. table.concat(errors, "\n- "), 0)
+-- Auto-discover and run all unit test modules in tests/unit/*.lua
+H.load_unit_dir(util.join_path(REPO_ROOT, "tests", "unit"))
+
+-- Clean up harness-owned temporary directories; cleanup failures fail the suite
+local clean_ok, clean_errs = H.cleanup_all()
+if not clean_ok then
+  H.record_failure("cleanup: tmpdirs", table.concat(clean_errs or {}, "; "))
 end
-return { passed = passed, failed = failed }
+
+local summary = H.summary()
+if summary.skipped > 0 then
+  print(string.format("\nSUMMARY: %d passed, %d failed (%d skipped, only=%s)", summary.passed, summary.failed, summary.skipped, tostring(H.get_filter())))
+else
+  print(string.format("\nSUMMARY: %d passed, %d failed", summary.passed, summary.failed))
+end
+if summary.failed > 0 then
+  error("Test failures:\n- " .. table.concat(summary.errors, "\n- "), 0)
+end
+return { passed = summary.passed, failed = summary.failed, skipped = summary.skipped }

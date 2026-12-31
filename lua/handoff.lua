@@ -5,6 +5,7 @@
 -- stale conductor calls, and keeps background wf_daemon monitoring alive.
 
 local util = require("util")
+local config = require("config")
 local state = require("state")
 local rexc = require("rex_compat")
 
@@ -244,9 +245,144 @@ function M.capture_and_build_bundle(cfg, rdir, st, old_profile, new_profile, old
   }
 end
 
+-- Resolve a filesystem path to its canonical real path (resolves symlinks such as
+-- /tmp -> /private/tmp on macOS, even when trailing leaf directories do not exist yet).
+-- Never lexically folds `..` before physical symlink resolution, preserves valid
+-- whitespace in path components (e.g. trailing spaces), and returns nil on error
+-- (including nonexistent trailing segments containing `..`, control chars, or symlink loops).
+function M.resolve_real_path(path)
+  if type(path) ~= "string" or util.trim(path) == "" then
+    return nil, "empty path"
+  end
+  if path:find("[%z\r\n]") then
+    return nil, "invalid path characters"
+  end
+  local expanded = util.expand_home(path)
+  if type(expanded) ~= "string" or util.trim(expanded) == "" then
+    return nil, "empty path after home expansion"
+  end
+  local sh_script = table.concat({
+    'p="$1"',
+    "nl='\n'",
+    'case "$p" in /*) ;; *) p="$PWD/$p" ;; esac',
+    'tail=""',
+    'hops=0',
+    'while [ -n "$p" ]; do',
+    '  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done',
+    '  if [ -d "$p" ]; then',
+    '    base=$(CDPATH= cd -P -- "$p" 2>/dev/null && pwd -P && printf x) || exit 1',
+    '    base="${base%x}"',
+    '    base="${base%$nl}"',
+    '    if [ -n "$tail" ]; then',
+    '      if [ "$base" = "/" ]; then printf "/%s\\n" "$tail"; else printf "%s/%s\\n" "$base" "$tail"; fi',
+    '    else',
+    '      printf "%s\\n" "$base"',
+    '    fi',
+    '    exit 0',
+    '  fi',
+    '  if [ -L "$p" ]; then',
+    '    if [ "$hops" -ge 20 ]; then exit 1; fi',
+    '    hops=$((hops + 1))',
+    '    target=$(readlink "$p" && printf x) || exit 1',
+    '    target="${target%x}"',
+    '    target="${target%$nl}"',
+    '    [ -n "$target" ] || exit 1',
+    '    case "$target" in',
+    '      /*) p="$target" ;;',
+    '      *)',
+    '        parent=$(dirname -- "$p" && printf x) || exit 1',
+    '        parent="${parent%x}"',
+    '        parent="${parent%$nl}"',
+    '        if [ "$parent" = "/" ]; then p="/$target"; else p="$parent/$target"; fi',
+    '        ;;',
+    '    esac',
+    '    continue',
+    '  fi',
+    '  if [ -n "$tail" ] && [ -e "$p" ]; then',
+    '    exit 1',
+    '  fi',
+    '  if [ "$p" = "/" ]; then exit 1; fi',
+    '  seg=$(basename -- "$p" && printf x) || exit 1',
+    '  seg="${seg%x}"',
+    '  seg="${seg%$nl}"',
+    '  if [ "$seg" = ".." ]; then exit 1; fi',
+    '  if [ "$seg" != "." ] && [ "$seg" != "/" ] && [ -n "$seg" ]; then',
+    '    if [ -n "$tail" ]; then tail="$seg/$tail"; else tail="$seg"; fi',
+    '  fi',
+    '  parent=$(dirname -- "$p" && printf x) || exit 1',
+    '  parent="${parent%x}"',
+    '  parent="${parent%$nl}"',
+    '  if [ "$parent" = "$p" ]; then exit 1; fi',
+    '  p="$parent"',
+    'done',
+    'exit 1',
+  }, "\n")
+  local r, err = rex.exec({ "sh", "-c", sh_script, "wf-realpath", expanded })
+  if not r or not r.ok then
+    return nil, "failed to resolve real path: " .. tostring(path) .. (err and (" (" .. tostring(err) .. ")") or "")
+  end
+  local out = tostring(r.stdout or "")
+  if out:sub(-1) == "\n" then
+    out = out:sub(1, -2)
+  end
+  if out == "" or out:sub(1, 1) ~= "/" or out:find("[%z\r\n]") then
+    return nil, "invalid resolved real path for: " .. tostring(path)
+  end
+  if out ~= "/" then out = out:gsub("/+$", "") end
+  if out == "/.." or util.ends_with(out, "/..") or out:find("/../", 1, true) ~= nil then
+    return nil, "unresolved parent traversal in path: " .. tostring(path)
+  end
+  return out
+end
+
+-- Verify that run_dir lives strictly inside cfg.settings.cache_root (after resolving real paths).
+function M.check_run_dir_in_cache_root(cfg, rdir)
+  if type(rdir) ~= "string" or util.trim(rdir) == "" then
+    return false, "refused: empty run_dir"
+  end
+  if type(cfg) ~= "table" then
+    return false, "refused: missing config to verify cache_root"
+  end
+  local cache_root = (cfg.settings and cfg.settings.cache_root) or "~/.aiworkflow"
+  local real_cache, cerr = M.resolve_real_path(cache_root)
+  if not real_cache or real_cache == "" or real_cache == "/" then
+    return false, "refused: invalid cache_root (" .. tostring(cache_root) .. "): " .. tostring(cerr or "unresolved")
+  end
+  local real_rdir, rerr = M.resolve_real_path(rdir)
+  if not real_rdir or real_rdir == "" then
+    return false, "refused: invalid run_dir (" .. tostring(rdir) .. "): " .. tostring(rerr or "unresolved")
+  end
+  if real_rdir == real_cache or not util.starts_with(real_rdir, real_cache .. "/") then
+    return false, string.format(
+      "refused: run_dir (%s -> %s) is outside configured cache_root (%s -> %s)",
+      tostring(rdir), tostring(real_rdir), tostring(cache_root), tostring(real_cache)
+    )
+  end
+  return true, real_rdir, real_cache
+end
+
 -- Ensure wf_daemon is running if the workflow is in an active execution stage
-function M.ensure_daemon_alive(repo_root, rdir, st)
-  if st.is_git == false or not st.cloned or not st.clone_dir then
+function M.ensure_daemon_alive(repo_root, rdir, st, cfg)
+  local eff_cfg = cfg
+  if type(eff_cfg) ~= "table" then
+    if type(repo_root) ~= "string" or util.trim(repo_root) == "" then
+      local reason = "refused to start daemon: missing repo_root/cfg to verify cache_root"
+      return { needed = true, started = false, refused = true, ok = false, error = reason }, reason
+    end
+    local loaded, cerr = config.load_models(repo_root)
+    if not loaded then
+      local reason = "refused to start daemon: failed to load models config from " .. tostring(repo_root) .. ": " .. tostring(cerr)
+      return { needed = true, started = false, refused = true, ok = false, error = reason }, reason
+    end
+    eff_cfg = loaded
+  end
+  local ok_dir, real_or_err = M.check_run_dir_in_cache_root(eff_cfg, rdir)
+  if not ok_dir then
+    return { needed = true, started = false, refused = true, ok = false, error = real_or_err }, real_or_err
+  end
+  local canon_rdir = real_or_err
+
+  if not st or st.is_git == false or not st.cloned or not st.clone_dir then
     return { needed = false }
   end
   if st.stage ~= "dispatch" and st.stage ~= "working" and st.stage ~= "verify" then
@@ -255,7 +391,7 @@ function M.ensure_daemon_alive(repo_root, rdir, st)
     if not has_active then return { needed = false } end
   end
 
-  local lp = state.lock_path(rdir)
+  local lp = state.lock_path(canon_rdir)
   if util.file_exists(lp) then
     local lk = util.read_json(lp)
     if lk and lk.pid and util.is_pid_alive(lk.pid) then
@@ -266,8 +402,8 @@ function M.ensure_daemon_alive(repo_root, rdir, st)
   local rex_bin = (os.getenv("HOME") or "") .. "/.local/bin/rex"
   if not util.file_exists(rex_bin) then rex_bin = "rex" end
   local main_lua = util.join_path(repo_root, "lua", "main.lua")
-  local dlog = util.join_path(rdir, "daemon.log")
-  local json_args = rex.json.encode({ cmd = "daemon", repo_root = repo_root, run_dir = rdir })
+  local dlog = util.join_path(canon_rdir, "daemon.log")
+  local json_args = rex.json.encode({ cmd = "daemon", repo_root = repo_root, run_dir = canon_rdir })
   local argv
   if st.session_id and st.session_id ~= "" then
     argv = { "sh", "-c", 'exec "$1" do -s "$2" "$3" --args "$4" >> "$5" 2>&1', "wf-daemon", rex_bin, st.session_id, main_lua, json_args, dlog }

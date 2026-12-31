@@ -1260,6 +1260,10 @@ function M.reconcile_once(ctx)
 end
 
 function M.run_daemon(cfg, rdir)
+  local ok_dir, real_or_err = handoff.check_run_dir_in_cache_root(cfg, rdir)
+  if not ok_dir then return nil, real_or_err end
+  rdir = real_or_err
+
   local ok_lock, lerr = state.acquire_lock(rdir)
   if not ok_lock then return nil, lerr end
 
