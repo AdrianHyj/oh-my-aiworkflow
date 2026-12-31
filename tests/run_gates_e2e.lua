@@ -653,10 +653,71 @@ test("CLI bin/wf round-trip exercises all core subcommands and commits spec+plan
   local rd2 = wf({ cmd = "ready", repo_root = tmp_repo, run_dir = created.run_dir })
   assert_eq(table.concat(rd2.ready, ","), "T1", "T1 ready after unfreeze")
 
+  -- F063 / F018: prepare origin invariants (HEAD SHA, staged index, untracked file)
+  local origin_branch_before = util.trim(rex.exec({ "git", "symbolic-ref", "--short", "HEAD" }, { cwd = origin }).stdout)
+  local origin_head_before = util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = origin }).stdout)
+  util.write_file(util.join_path(origin, "origin-staged.txt"), "staged-content-v1\n")
+  local stage_r = rex.exec({ "git", "add", "origin-staged.txt" }, { cwd = origin })
+  assert_true(stage_r and stage_r.ok, "staged test file in origin")
+  local origin_cached_before = rex.exec({ "git", "diff", "--cached" }, { cwd = origin }).stdout
+  local origin_untracked_path = util.join_path(origin, "origin-untracked.txt")
+  util.write_file(origin_untracked_path, "keep-untracked-v1\n")
+
+  -- Early push-back while T1 is still pending MUST be refused, leaving state, clone, and origin untouched!
+  local st_before_early_pb = util.read_file(state.state_path(created.run_dir))
+  local clone_head_before_early_pb = util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = ap.clone_dir }).stdout)
+  local bad_pb_early = rex.exec({
+    "rex", "do", util.join_path(tmp_repo, "lua", "main.lua"),
+    "--args", rex.json.encode({ cmd = "push-back", repo_root = tmp_repo, run_dir = created.run_dir, skip_prompt = true }),
+  }, { timeout = 15 })
+  assert_eq(bad_pb_early.ok, false, "F063/F018: push-back MUST be refused before tasks complete")
+  assert_eq(util.read_file(state.state_path(created.run_dir)), st_before_early_pb, "state.json unchanged after refused push-back")
+  assert_eq(util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = ap.clone_dir }).stdout), clone_head_before_early_pb, "clone HEAD unchanged after refused push-back")
+  local early_branch_chk = rex.exec({ "git", "rev-parse", "--verify", "refs/heads/" .. created.branch }, { cwd = origin })
+  assert_eq(early_branch_chk.ok, false, "no branch created in origin after refused push-back")
+
+  -- Now complete T1, commit task output + 03-summary.md in clone, and mark summary ready
+  util.write_file(util.join_path(ap.clone_dir, "a.txt"), "cli-t1-done\n")
+  local c_t1 = assert(git.commit_files_in_clone(ap.clone_dir, { "a.txt" }, "T1: CLI T1"))
+  local sum_rel = util.join_path("docs", "cli-demo", "03-summary.md")
+  local sum_abs = util.join_path(ap.clone_dir, sum_rel)
+  local sum_cache = util.join_path(created.run_dir, "03-summary.md")
+  util.atomic_write(sum_abs, "# CLI Demo Summary\n\nAll tasks completed. 未配置全量测试。\n")
+  util.atomic_write(sum_cache, "# CLI Demo Summary\n\nAll tasks completed. 未配置全量测试。\n")
+  assert(git.commit_files_in_clone(ap.clone_dir, { sum_rel }, "docs: add workflow acceptance summary"))
+  local st_ready_pb = assert(state.load(created.run_dir))
+  st_ready_pb.tasks.T1.status = "done"
+  st_ready_pb.tasks.T1.round = 1
+  st_ready_pb.tasks.T1.merged_sha = c_t1
+  st_ready_pb.acceptance = {
+    status = "not_configured",
+    ok = true,
+    configured = false,
+    branch_sha = c_t1,
+    at = util.now_iso(),
+  }
+  st_ready_pb.summary_path = sum_cache
+  st_ready_pb.stage = "summary"
+  assert(state.save(created.run_dir, st_ready_pb, { is_control = true }))
+
   local pb = wf({ cmd = "push-back", repo_root = tmp_repo, run_dir = created.run_dir, skip_prompt = true })
-  assert_eq(pb.ok, true, "push-back succeeded")
+  assert_eq(pb.ok, true, "push-back succeeded after task completion and summary")
   local st_final = wf({ cmd = "status", repo_root = tmp_repo, run_dir = created.run_dir })
   assert_eq(st_final.state.stage, "done", "stage=done after push-back")
+  assert_eq(st_final.state.pushed_back, true, "pushed_back=true after push-back")
+
+  -- Idempotent repeat push-back still succeeds
+  local pb_repeat = wf({ cmd = "push-back", repo_root = tmp_repo, run_dir = created.run_dir, skip_prompt = true })
+  assert_eq(pb_repeat.ok, true, "repeat push-back on done run still succeeds")
+  assert_eq(pb_repeat.already_pushed, true, "repeat push-back reports already_pushed")
+
+  -- F063: Verify origin repo current branch, HEAD SHA, staged index, and untracked file content are completely untouched
+  assert_eq(util.trim(rex.exec({ "git", "symbolic-ref", "--short", "HEAD" }, { cwd = origin }).stdout), origin_branch_before, "origin checked-out branch unchanged")
+  assert_eq(util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = origin }).stdout), origin_head_before, "origin HEAD SHA unchanged")
+  assert_eq(rex.exec({ "git", "diff", "--cached" }, { cwd = origin }).stdout, origin_cached_before, "origin staged index unchanged")
+  assert_eq(util.read_file(origin_untracked_path), "keep-untracked-v1\n", "origin untracked file content unchanged")
+  local delivered_chk = rex.exec({ "git", "rev-parse", "--verify", "refs/heads/" .. created.branch }, { cwd = origin })
+  assert_true(delivered_chk and delivered_chk.ok, "delivered demand branch exists in origin")
   assert_true(util.file_exists(wf_bin), "wf binary present")
 
   -- Cleanup guards: refuse active run, allow clone-only cleanup then full cleanup while preserving origin repo & parent cache!
@@ -1125,6 +1186,7 @@ esac
 ]], glitch_flag, glitch_flag))
 
   local origin = make_repo("repoAuto-" .. run_tag)
+  local origin_head_m = util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = origin }).stdout)
   -- Also put an untracked scratch file in origin to verify unattended `wf start` warns instead of blocking!
   util.write_file(util.join_path(origin, "local-notes.tmp"), "scratch\n")
 
@@ -1186,6 +1248,8 @@ esac
   assert_true(bchk and bchk.ok, "aiw/全自动测试 branch delivered to origin repo")
   assert_true(bchk.stdout:find("t1%.txt") ~= nil and bchk.stdout:find("t2%.txt") ~= nil and bchk.stdout:find("t3%.txt") ~= nil, "all 3 task files merged")
   assert_true(bchk.stdout:find("03%-summary%.md") ~= nil, "03-summary.md committed on demand branch")
+  assert_eq(util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = origin }).stdout), origin_head_m, "origin HEAD SHA untouched by unattended push-back")
+  assert_eq(util.read_file(util.join_path(origin, "local-notes.tmp")), "scratch\n", "origin untracked file untouched by unattended push-back")
 end)
 
 -- N. Zero-Silent-Stop Guarantee:

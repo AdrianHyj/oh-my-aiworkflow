@@ -8,6 +8,7 @@
 
 local util = require("util")
 local state = require("state")
+local dag = require("dag")
 local rexc = require("rex_compat")
 local stream_view = require("stream_view")
 local handoff = require("handoff")
@@ -511,8 +512,10 @@ function M.render_run_box(cfg, rdir, st, opts)
   local border_col = has_alert and "yellow" or (st.stage == "done" and "green" or "dim")
 
   local task_order = st.task_order or {}
-  local total_tasks = #task_order
-  local done_tasks = 0
+  local stats = dag.completion_stats(st)
+  local total_tasks = stats.total
+  local done_tasks = stats.done
+  local skipped_tasks = stats.skipped
   local active_by_task = {}
   local loose_runs = {}
   for _, rec in pairs(st.active_runs or {}) do
@@ -522,18 +525,15 @@ function M.render_run_box(cfg, rdir, st, opts)
       loose_runs[#loose_runs + 1] = rec
     end
   end
-  for _, tid in ipairs(task_order) do
-    local t = st.tasks and st.tasks[tid]
-    if t and (t.status == "done" or t.status == "skipped") then
-      done_tasks = done_tasks + 1
-    end
-  end
 
   local conductor_prof = (st.overrides and st.overrides.discuss)
     or (cfg and cfg.roles and cfg.roles.discuss and cfg.roles.discuss.profile)
     or "claude_opus"
   local stage_txt = STAGE_LABELS[st.stage] or tostring(st.stage or "-")
   local pbar = make_progress_bar(done_tasks, total_tasks, compact and 6 or 10)
+  if skipped_tasks > 0 then
+    pbar = pbar .. string.format(" 跳过:%d", skipped_tasks)
+  end
 
   local top_title = compact
     and string.format("看板 · %s · %s", tostring(st.work or st.run_id or ""), clock_str)
@@ -561,7 +561,9 @@ function M.render_run_box(cfg, rdir, st, opts)
 
   -- Alert / Gate / Completion banner
   if st.stage == "done" then
-    local msg = string.format("✓ 项目已全部完成并推回原仓库分支 %s（完整验收汇报见上方 Discuss 对话框底部）", tostring(st.branch or "-"))
+    local msg = skipped_tasks > 0
+      and string.format("✓ 部分交付已完成（完成 %d，跳过 %d）并推回原仓库分支 %s（完整验收汇报见上方 Discuss 对话框底部）", done_tasks, skipped_tasks, tostring(st.branch or "-"))
+      or string.format("✓ 项目已全部完成并推回原仓库分支 %s（完整验收汇报见上方 Discuss 对话框底部）", tostring(st.branch or "-"))
     header_lines[#header_lines + 1] = box_row(paint(M.clip_plain(msg, inner_w), "bgreen"), inner_w, border_col)
   elseif st.conductor_paused then
     local msg = "⏸ 指挥超额暂停(已锁切换): " .. tostring(st.freeze_reason or "")

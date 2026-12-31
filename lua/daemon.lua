@@ -16,6 +16,7 @@ local agent = require("agent")
 local verify = require("verify")
 local rexc = require("rex_compat")
 local handoff = require("handoff")
+local delivery = require("delivery")
 
 local M = {}
 
@@ -336,9 +337,52 @@ local function worktree_dir(st, slot)
   return util.normalize_path(st.clone_dir) .. ".worktrees/" .. tostring(slot)
 end
 
+local function is_worktree_occupied_by_other(st, task_id, slot, wt_dir_path)
+  local norm_wt = (type(wt_dir_path) == "string" and wt_dir_path ~= "") and util.normalize_path(wt_dir_path) or nil
+  for _, tid in ipairs(st.task_order or {}) do
+    if tid ~= task_id then
+      local ot = st.tasks and st.tasks[tid]
+      if ot then
+        local holds_pending_wt = (ot.status == "pending")
+          and type(ot.worktree_dir) == "string"
+          and ot.worktree_dir ~= ""
+        if dag.is_active_status(ot.status) or holds_pending_wt then
+          if slot ~= nil and ot.worktree_slot == slot then
+            return true
+          end
+          if norm_wt and type(ot.worktree_dir) == "string" and ot.worktree_dir ~= "" and util.normalize_path(ot.worktree_dir) == norm_wt then
+            return true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function can_reuse_task_worktree(st, task_id)
+  local t = st.tasks and st.tasks[task_id]
+  if not t or type(t.worktree_dir) ~= "string" or t.worktree_dir == "" then
+    return false
+  end
+  if not util.file_exists(util.join_path(t.worktree_dir, ".git")) then
+    return false
+  end
+  if is_worktree_occupied_by_other(st, task_id, t.worktree_slot, t.worktree_dir) then
+    return false
+  end
+  local expected_branch = (type(t.task_branch) == "string" and t.task_branch ~= "")
+    and t.task_branch
+    or (tostring(st.branch or "") .. "-" .. tostring(task_id))
+  if not git.worktree_branch_matches(t.worktree_dir, expected_branch) then
+    return false
+  end
+  return true
+end
+
 local function allocate_worktree_slot(st, task_id)
   local t = st.tasks[task_id]
-  if t.worktree_slot and t.worktree_dir then
+  if t.worktree_slot and t.worktree_dir and can_reuse_task_worktree(st, task_id) then
     return t.worktree_slot
   end
   local used = {}
@@ -620,9 +664,11 @@ local function spawn_wrapped_run(ctx, opts)
   end
 
   local base_dir = opts.task_id and state.task_dir(rdir, opts.task_id) or rdir
-  local meta_path = util.join_path(base_dir, string.format("meta-%s-r%d.json", opts.role, opts.round or 0))
-  local log_path = util.join_path(base_dir, "logs", string.format("%s-r%d.log", opts.role, opts.round or 0))
-  local out_file = util.join_path(base_dir, string.format("out-%s-r%d.txt", opts.role, opts.round or 0))
+  local attempt_num = tonumber(opts.attempt) or 1
+  local attempt_suffix = (attempt_num > 1) and string.format("-a%d", attempt_num) or ""
+  local meta_path = util.join_path(base_dir, string.format("meta-%s-r%d%s.json", opts.role, opts.round or 0, attempt_suffix))
+  local log_path = util.join_path(base_dir, "logs", string.format("%s-r%d%s.log", opts.role, opts.round or 0, attempt_suffix))
+  local out_file = util.join_path(base_dir, string.format("out-%s-r%d%s.txt", opts.role, opts.round or 0, attempt_suffix))
 
   local role_cfg = cfg.roles[opts.role] or {}
   local add_dirs = { state.project_cache_dir(cfg, st.project), rdir }
@@ -664,7 +710,6 @@ local function spawn_wrapped_run(ctx, opts)
 
   -- Close any leftover non-active task/summary windows of this workflow run before opening a new one
   local should_sweep = (not cfg.settings or cfg.settings.auto_close_finished_workers ~= false)
-    and (not cfg.settings or cfg.settings.auto_prompt_on_complete ~= false or cfg.settings.force_close_workers == true)
   if should_sweep then
     pcall(close_stale_task_panes, st)
   end
@@ -685,7 +730,52 @@ local function spawn_wrapped_run(ctx, opts)
   end
 
   local run_key = string.format("%s:%s:%d:%d", opts.task_id or "RUN", opts.role, opts.round or 0, now_epoch(ctx))
-  os.remove(meta_path)
+
+  -- Reliably archive/remove any stale output file and meta file before launching a new invocation
+  -- so Codex/tool parsers can NEVER mistake an older attempt's output for the new attempt's result.
+  local function clear_stale_file(fpath, archive_old)
+    if type(fpath) ~= "string" or fpath == "" or not util.file_exists(fpath) then
+      return true
+    end
+    if archive_old then
+      local stamp = now_epoch(ctx)
+      local bak = string.format("%s.stale-%d", fpath, stamp)
+      local idx = 1
+      while util.file_exists(bak) do
+        idx = idx + 1
+        bak = string.format("%s.stale-%d-%d", fpath, stamp, idx)
+      end
+      local ok_ren = os.rename(fpath, bak)
+      if not ok_ren then
+        os.remove(fpath)
+      end
+    else
+      os.remove(fpath)
+    end
+    if util.file_exists(fpath) then
+      return false, "failed to clear stale artifact before dispatch: " .. tostring(fpath)
+    end
+    return true
+  end
+
+  local ok_cl_out, err_cl_out = clear_stale_file(out_file, true)
+  local ok_cl_meta, err_cl_meta = ok_cl_out and clear_stale_file(meta_path, false) or false, err_cl_out
+  if not ok_cl_out or not ok_cl_meta then
+    local cerr = tostring(err_cl_out or err_cl_meta or "failed to clear stale dispatch artifact")
+    if opts.phase == "summary" then
+      st.summary_path = nil
+      st.stage = "summary"
+      local smsg = "汇总派发前清理旧输出文件失败: " .. cerr
+      state.set_waiting(st, "summary_failed", smsg, { "retry", "accept", "abort" }, nil)
+      handoff.append_live_feed(rdir, "summary_failed", smsg)
+      state.save(rdir, st)
+    else
+      if task then task.status = "waiting" end
+      state.set_waiting(st, "error", cerr, { "retry", "abort" }, opts.task_id)
+      state.save(rdir, st)
+    end
+    return nil, cerr
+  end
 
   local pane, serr = rexc.spawn_pane{
     session_id = st.session_id,
@@ -783,14 +873,26 @@ local function dispatch_code(ctx, task_id, extra_context, override_role, dispatc
   end
   local round = task.round
 
+  local can_reuse = (round > 1 or dispatch_opts.no_round_increment) and can_reuse_task_worktree(st, task_id)
+  if not can_reuse then
+    -- Clear any stale/reused slot or mismatched branch binding before allocating a fresh worktree
+    task.worktree_slot = nil
+    task.worktree_dir = nil
+    task.task_branch = nil
+    task.base_sha = nil
+  end
+
   local slot = allocate_worktree_slot(st, task_id)
   local wt_dir = worktree_dir(st, slot)
   local task_branch = st.branch .. "-" .. task_id
 
-  if (round > 1 or dispatch_opts.no_round_increment) and task.worktree_dir and util.file_exists(util.join_path(task.worktree_dir, ".git")) then
-    -- Rework / conflict / quota-fallback round: KEEP existing dirty worktree and uncommitted work as-is!
+  if can_reuse then
+    -- Rework / conflict / quota-fallback round: KEEP verified existing dirty worktree and uncommitted work as-is!
     wt_dir = task.worktree_dir
     task_branch = task.task_branch or task_branch
+    if type(task.base_sha) ~= "string" or task.base_sha == "" then
+      task.base_sha = git.ref_sha(st.clone_dir, "refs/heads/" .. st.branch) or git.head_sha(wt_dir)
+    end
   else
     local wt, werr = git.ensure_worktree(st.clone_dir, wt_dir, task_branch, st.branch)
     if not wt then
@@ -1521,76 +1623,784 @@ local function handle_triage_done(ctx, run_rec, parsed_out)
   finish_and_merge_task(ctx, task_id)
 end
 
-local function handle_summary_done(ctx, parsed_out)
+local function add_unique_warning(st, msg)
+  st.warnings = st.warnings or {}
+  for _, existing in ipairs(st.warnings) do
+    if existing == msg then return end
+  end
+  st.warnings[#st.warnings + 1] = msg
+end
+
+local function build_summary_prompt(cfg, rdir, st)
+  local stats = dag.completion_stats(st)
+  local lines = {
+    string.format("Generate the final Markdown acceptance report for run %s.", tostring(st.run_id)),
+    string.format("State file: `%s`", state.state_path(rdir)),
+    string.format("Spec: `%s`", tostring(st.spec_path or "")),
+    string.format("Clone dir: `%s`", tostring(st.clone_dir or "")),
+    string.format("Branch: `%s`", tostring(st.branch or "")),
+    string.format("Task completion: %d done, %d skipped, %d total.", stats.done, stats.skipped, stats.total),
+  }
+
+  local acc = type(st.acceptance) == "table" and st.acceptance or nil
+  if not acc or acc.status == "not_configured" then
+    lines[#lines + 1] = "Full acceptance test status: 未配置全量测试 (project.toml 未设置 test_cmd). Explicitly state 「未配置全量测试」 in the report."
+  elseif acc.ok == true then
+    lines[#lines + 1] = string.format(
+      "Full acceptance test status: PASSED (cmd=`%s`, exit=%s, branch_sha=%s, log=`%s`).",
+      tostring(acc.cmd or ""),
+      tostring(acc.exit_code or 0),
+      tostring(acc.branch_sha or ""),
+      tostring(acc.log_path or "")
+    )
+  else
+    lines[#lines + 1] = string.format(
+      "Full acceptance test status: FAILED/ERROR (status=%s, exit=%s, timed_out=%s, cmd=`%s`, error=%s, log=`%s`), explicitly ACCEPTED by user to continue delivery. Clearly record this accepted exception in the report.",
+      tostring(acc.status or "failed"),
+      tostring(acc.exit_code or "-"),
+      tostring(acc.timed_out == true),
+      tostring(acc.cmd or "-"),
+      tostring(acc.error or "-"),
+      tostring(acc.log_path or "-")
+    )
+  end
+
+  if stats.skipped > 0 then
+    lines[#lines + 1] = string.format(
+      "Delivery scope: 部分交付 (partial delivery: %d/%d done, %d skipped: %s). User explicitly accepted partial delivery; clearly highlight partial delivery and skipped tasks in the report.",
+      stats.done, stats.total, stats.skipped, table.concat(stats.skipped_ids, ", ")
+    )
+  end
+
+  local accepted_notes = delivery.format_acceptance_records(st)
+  if #accepted_notes > 0 then
+    lines[#lines + 1] = "User-accepted delivery exceptions (record all in report): " .. table.concat(accepted_notes, "; ")
+  end
+
+  local will_auto_push = (cfg and cfg.settings and cfg.settings.auto_push_back_on_complete == true)
+  if will_auto_push then
+    lines[#lines + 1] = "Push-back mode: auto_push_back_on_complete=true (the orchestrator will automatically push the local demand branch to the local origin repo after archiving this summary; do NOT tell the user to run Accept & Push Branch Back — instead provide origin merge & cleanup instructions)."
+  else
+    lines[#lines + 1] = "Push-back mode: auto_push_back_on_complete=false (the orchestrator will NOT auto-push; instruct the user to review this summary and run `wf push-back` or `wf` -> `Accept & Push Branch Back…` before merging)."
+  end
+
+  lines[#lines + 1] = "Include task matrix, verification evidence, ALL rejected review findings with reasons, scope drift, lockfile changes, user-accepted exceptions (if any), and merge recommendations matching the push-back mode above."
+  return table.concat(lines, "\n")
+end
+
+local function reload_disk_state_or_abort(ctx, context_label)
+  local disk_st, derr = state.load(ctx.rdir)
+  if not disk_st then
+    ctx._abort_reconcile_save = true
+    local smsg = string.format("%s读取 state.json 失败，已中止本轮处理: %s", tostring(context_label or ""), tostring(derr))
+    add_unique_warning(ctx.st, smsg)
+    handoff.append_live_feed(ctx.rdir, "state_load_error", smsg)
+    return nil, derr
+  end
+  state.merge_control_updates(disk_st, ctx.st)
+  return disk_st, nil
+end
+
+local function save_existing_state(ctx, opts)
+  opts = opts and util.deepcopy(opts) or {}
+  opts.require_existing = true
+  opts.require_lock = true
+  local ok, err, extra = state.save(ctx.rdir, ctx.st, opts)
+  if not ok and not (extra and extra.conflict and not extra.read_error) then
+    ctx._abort_reconcile_save = true
+    local smsg = "保存 state.json 失败（文件缺失、损坏或锁失败），已中止本轮处理: " .. tostring(err)
+    add_unique_warning(ctx.st, smsg)
+    handoff.append_live_feed(ctx.rdir, "state_save_error", smsg)
+  end
+  return ok, err, extra
+end
+
+local function complete_pushed_delivery(ctx, target_sha, recovered)
   local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
+  local prev_stage = st.stage
+  local prev_pushed = st.pushed_back
+  local prev_pushed_sha = st.pushed_sha
+  local prev_pending_sha = st.pending_push_sha
+  local prev_pending_token = st.pending_push_token
+  local prev_pending_owner = st.pending_push_owner
+  local prev_landed_sha = st.landed_push_sha
+  local prev_completed = st.completed_epoch
+  local prev_notify = st.pending_completion_notify
+
+  st.pushed_back = true
+  st.pushed_sha = target_sha
+  st.pending_push_sha = nil
+  st.pending_push_token = nil
+  st.pending_push_owner = nil
+  st.landed_push_sha = nil
+  st.completed_epoch = st.completed_epoch or now_epoch(ctx)
+  st.stage = "done"
+  state.clear_waiting(st)
+
+  local stats = dag.completion_stats(st)
+  local partial_note = stats.skipped > 0
+    and string.format(" (partial delivery: %d/%d done, %d skipped)", stats.done, stats.total, stats.skipped)
+    or ""
+  local notify_key = "done:" .. tostring(st.branch or st.run_id or "")
+  if st.session_id and st.discuss_block_id and cfg.settings and cfg.settings.notify_conductor_on_gate ~= false and cfg.settings.auto_prompt_on_complete ~= false and st.last_conductor_notify_key ~= notify_key then
+    st.pending_completion_notify = true
+  end
+
+  local control_changed = nil
+  local ok_save, err_save = state.save(rdir, st, {
+    require_lock = true,
+    before_write = function(merged_st, disk_st, _merged)
+      disk_st.busy_seconds = math.max(tonumber(disk_st.busy_seconds) or 0, tonumber(merged_st.busy_seconds) or 0)
+      if disk_st.stage == "done" and disk_st.pushed_back == true then
+        disk_st.pushed_sha = disk_st.pushed_sha or target_sha
+        disk_st.pending_push_sha = nil
+        disk_st.pending_push_token = nil
+        disk_st.pending_push_owner = nil
+        disk_st.landed_push_sha = nil
+        return true, nil, disk_st
+      end
+      local ok_fin, fin_reasons = delivery.can_finalize_landed_push(cfg, rdir, disk_st, target_sha)
+      if not ok_fin then
+        control_changed = {
+          stage = disk_st.stage,
+          freeze_dispatch = disk_st.freeze_dispatch,
+          reasons = fin_reasons or {},
+        }
+        if disk_st.pending_push_sha == target_sha then
+          disk_st.pending_push_sha = nil
+          disk_st.pending_push_token = nil
+          disk_st.pending_push_owner = nil
+        end
+        disk_st.landed_push_sha = target_sha
+        state.record_event(
+          disk_st,
+          "push_landed_control_changed",
+          string.format(
+            "branch %s (%s) already landed on origin_repo, but concurrent control state prevented marking done: %s",
+            tostring(disk_st.branch),
+            tostring(target_sha):sub(1, 12),
+            table.concat(fin_reasons or {}, "; ")
+          )
+        )
+        return true, nil, disk_st
+      end
+
+      local dstats = dag.completion_stats(disk_st)
+      local dpartial = dstats.skipped > 0
+        and string.format(" (partial delivery: %d/%d done, %d skipped)", dstats.done, dstats.total, dstats.skipped)
+        or ""
+      local ev_msg = recovered
+        and string.format("recovered already-pushed branch %s (%s) on origin repo %s%s", tostring(disk_st.branch), tostring(target_sha):sub(1, 12), tostring(disk_st.origin_repo), dpartial)
+        or string.format("auto-pushed branch %s (%s) to origin repo %s%s", tostring(disk_st.branch), tostring(target_sha):sub(1, 12), tostring(disk_st.origin_repo), dpartial)
+
+      disk_st.pushed_back = true
+      disk_st.pushed_sha = target_sha
+      disk_st.pending_push_sha = nil
+      disk_st.pending_push_token = nil
+      disk_st.pending_push_owner = nil
+      disk_st.landed_push_sha = nil
+      disk_st.completed_epoch = disk_st.completed_epoch or now_epoch(ctx)
+      disk_st.stage = "done"
+      state.clear_waiting(disk_st)
+      state.record_event(disk_st, "pushed_back", ev_msg)
+      local dnotify_key = "done:" .. tostring(disk_st.branch or disk_st.run_id or "")
+      if disk_st.session_id and disk_st.discuss_block_id and cfg.settings and cfg.settings.notify_conductor_on_gate ~= false and cfg.settings.auto_prompt_on_complete ~= false and disk_st.last_conductor_notify_key ~= dnotify_key then
+        disk_st.pending_completion_notify = true
+      end
+      return true, nil, disk_st
+    end,
+  })
+  if not ok_save then
+    -- Restore in-memory pre-done markers so next tick/restart retries persisting `done`
+    -- via pending_push_sha reconciliation without executing git push again.
+    st.stage = prev_stage or "summary"
+    st.pushed_back = prev_pushed
+    st.pushed_sha = prev_pushed_sha
+    st.pending_push_sha = target_sha or prev_pending_sha
+    st.pending_push_token = prev_pending_token
+    st.pending_push_owner = prev_pending_owner
+    st.landed_push_sha = prev_landed_sha
+    st.completed_epoch = prev_completed
+    st.pending_completion_notify = prev_notify
+    local smsg = "推回已成功但保存 done 状态失败，将在下次轮询/重启自动补全: " .. tostring(err_save)
+    add_unique_warning(st, smsg)
+    handoff.append_live_feed(rdir, "state_save_error", smsg)
+    return false, err_save
+  end
+
+  if control_changed then
+    handoff.append_live_feed(
+      rdir,
+      "push_landed_control_changed",
+      string.format("branch %s (%s) landed on origin_repo; kept control state (%s)", tostring(st.branch), tostring(target_sha):sub(1, 12), tostring(st.stage))
+    )
+    return false, "control_changed"
+  end
+
+  handoff.append_live_feed(rdir, "done", "branch " .. tostring(st.branch) .. " pushed to local origin repo" .. partial_note)
+  if st.pending_completion_notify then
+    pcall(handoff.notify_conductor_completion, cfg, rdir, st)
+  end
+  return true
+end
+
+-- Reconcile any persisted pending_push_sha reservation:
+-- 1) If refs/heads/<st.branch> on origin_repo already equals pending_push_sha, finalize `done`
+--    (or record landed_push_sha if concurrent control changes invalidated delivery) without re-pushing.
+-- 2) If origin_repo has NOT received pending_push_sha and the reservation owner process is confirmed
+--    dead or expired (stale), atomically release the stale reservation so delivery can re-verify and proceed.
+local function reconcile_pending_push(ctx)
+  local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
+  if type(st) ~= "table" or st.pushed_back == true or st.stage == "done" or st.stage == "aborted" then
+    return false
+  end
+  if st.is_git == false or type(st.pending_push_sha) ~= "string" or st.pending_push_sha == "" then
+    return false
+  end
+  if type(st.origin_repo) ~= "string" or st.origin_repo == "" or type(st.branch) ~= "string" or st.branch == "" then
+    return false
+  end
+  local pending_sha = st.pending_push_sha
+  local pending_token = st.pending_push_token
+  local orig_sha = git.ref_sha(st.origin_repo, "refs/heads/" .. st.branch)
+  if orig_sha and orig_sha == pending_sha then
+    local ok_fin = complete_pushed_delivery(ctx, pending_sha, true)
+    return ok_fin == true
+  end
+
+  local now_ts = now_epoch(ctx)
+  local pinfo = delivery.inspect_pending_push(cfg, st, now_ts)
+  if pinfo.stale then
+    local landed_during_lock = false
+    local ok_rel, _err_rel, extra_rel = save_existing_state(ctx, {
+      before_write = function(_m, disk_cur)
+        if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+          return false, "terminal state"
+        end
+        if disk_cur.pending_push_sha ~= pending_sha or disk_cur.pending_push_token ~= pending_token then
+          return false, "pending push changed concurrently"
+        end
+        local cur_orig = disk_cur.origin_repo and disk_cur.branch
+          and git.ref_sha(disk_cur.origin_repo, "refs/heads/" .. disk_cur.branch)
+          or nil
+        if cur_orig and cur_orig == pending_sha then
+          landed_during_lock = true
+          return false, "pending push landed concurrently"
+        end
+        local cur_pinfo = delivery.inspect_pending_push(cfg, disk_cur, now_ts)
+        if not cur_pinfo.stale then
+          return false, "pending push is active"
+        end
+        disk_cur.pending_push_sha = nil
+        disk_cur.pending_push_token = nil
+        disk_cur.pending_push_owner = nil
+        if disk_cur.waiting_human and disk_cur.waiting_kind == "stalled" then
+          state.clear_waiting(disk_cur)
+        end
+        state.record_event(
+          disk_cur,
+          "stale_push_released",
+          string.format("released stale pending_push_sha (%s): %s", pending_sha:sub(1, 12), tostring(cur_pinfo.reason))
+        )
+        return true, nil, disk_cur
+      end,
+    })
+    if landed_during_lock then
+      local ok_fin = complete_pushed_delivery(ctx, pending_sha, true)
+      return ok_fin == true
+    end
+    if ok_rel then
+      handoff.append_live_feed(
+        rdir,
+        "stale_push_released",
+        string.format("released stale push reservation %s (%s)", pending_sha:sub(1, 12), tostring(pinfo.reason))
+      )
+    elseif extra_rel and extra_rel.read_error then
+      return false
+    end
+  end
+  return false
+end
+
+local function set_delivery_block_waiting(ctx, reasons, detail)
+  local st, rdir = ctx.st, ctx.rdir
+  local codes = (detail and detail.codes) or {}
+  local wk, wopts
+  if codes.nothing_delivered then
+    wk, wopts = "nothing_delivered", { "retry", "abort" }
+  elseif codes.partial_delivery then
+    wk, wopts = "partial_delivery", { "retry", "accept", "abort" }
+  elseif codes.acceptance_failed then
+    local is_branch_err = type(st.acceptance) == "table" and st.acceptance.status == "branch_error"
+    wk, wopts = "acceptance_failed", is_branch_err and { "retry", "abort" } or { "retry", "accept", "abort" }
+  elseif codes.summary_missing then
+    wk, wopts = "summary_failed", { "retry", "accept", "abort" }
+  elseif codes.conductor_paused then
+    wk, wopts = "conductor_quota", { "resume_conductor", "abort" }
+  elseif codes.freeze_dispatch then
+    wk, wopts = "spec_change", { "unfreeze", "abort" }
+  else
+    wk, wopts = "delivery_blocked", { "retry", "abort" }
+  end
+  local msg = "不满足交付条件: " .. table.concat(reasons or {}, "; ")
+  state.set_waiting(st, wk, msg, wopts, nil)
+  handoff.append_live_feed(rdir, wk, msg)
+  save_existing_state(ctx, {
+    before_write = function(merged_st, disk_cur)
+      if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+        return false, "terminal state"
+      end
+      return true, nil, merged_st
+    end,
+  })
+end
+
+local function finalize_delivery(ctx)
+  local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
+  if not reload_disk_state_or_abort(ctx, "finalize_delivery ") then
+    return false
+  end
+  if st.stage == "aborted" or st.stage == "done" then
+    return false
+  end
+
+  if reconcile_pending_push(ctx) then
+    return st.stage == "done"
+  end
+  if ctx._abort_reconcile_save then
+    return false
+  end
+
+  local ok_del, reasons, detail = delivery.check(cfg, rdir, st, { now_epoch = now_epoch(ctx) })
+  if not ok_del then
+    if detail and detail.codes and detail.codes.push_in_progress then
+      -- Another live push-back caller already reserved this push; defer without clobbering state.
+      return false
+    end
+    set_delivery_block_waiting(ctx, reasons, detail)
+    return false
+  end
+
+  local target_sha = detail and detail.target_sha
+  -- Auto push-back depends ONLY on auto_push_back_on_complete (decoupled from auto_prompt_on_complete)
+  local want_auto_push = cfg.settings and cfg.settings.auto_push_back_on_complete == true
+  local push_fail_warning = nil
+
+  if want_auto_push and st.is_git ~= false and st.cloned and st.clone_dir then
+    if type(target_sha) ~= "string" or target_sha == "" then
+      local msg = "不满足交付条件: 无法确定已核验的推回目标提交 SHA"
+      state.set_waiting(st, "delivery_blocked", msg, { "retry", "abort" }, nil)
+      handoff.append_live_feed(rdir, "delivery_blocked", msg)
+      save_existing_state(ctx)
+      return false
+    end
+    if type(st.origin_repo) ~= "string" or util.trim(st.origin_repo) == "" then
+      local msg = "不满足交付条件: 缺少有效的原仓库路径 (origin_repo)"
+      state.set_waiting(st, "delivery_blocked", msg, { "retry", "abort" }, nil)
+      handoff.append_live_feed(rdir, "delivery_blocked", msg)
+      save_existing_state(ctx)
+      return false
+    end
+
+    -- If the exact verified target_sha already landed on origin_repo from a prior interrupted/frozen push,
+    -- finalize cleanly without invoking git push a second time.
+    if st.landed_push_sha == target_sha then
+      local already_orig_sha = git.ref_sha(st.origin_repo, "refs/heads/" .. st.branch)
+      if already_orig_sha and already_orig_sha == target_sha then
+        return complete_pushed_delivery(ctx, target_sha, true)
+      end
+    end
+
+    -- Persist pending_push_sha + pending_push_token + pending_push_owner BEFORE pushing under write lock,
+    -- requiring valid existing disk state and re-verifying delivery.check on disk_st!
+    local now_ts = now_epoch(ctx)
+    local push_token = delivery.new_push_token("daemon")
+    local push_owner = delivery.make_push_owner("daemon", now_ts)
+    st.pending_push_sha = target_sha
+    st.pending_push_token = push_token
+    st.pending_push_owner = push_owner
+    local recheck_blocked = nil
+    local ok_pre, err_pre, _extra_pre = state.save(rdir, st, {
+      require_lock = true,
+      before_write = function(merged_st, disk_cur, _merged)
+        if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+          recheck_blocked = { terminal = true, stage = disk_cur.stage }
+          return false, "control state changed to " .. tostring(disk_cur.stage)
+        end
+        if type(disk_cur.pending_push_sha) == "string" and disk_cur.pending_push_sha ~= "" then
+          local cur_pinfo = delivery.inspect_pending_push(cfg, disk_cur, now_ts)
+          if cur_pinfo.active then
+            recheck_blocked = { push_in_progress = true }
+            return false, "another push-back is already in progress"
+          end
+          local cur_orig = disk_cur.origin_repo and disk_cur.branch
+            and git.ref_sha(disk_cur.origin_repo, "refs/heads/" .. disk_cur.branch)
+            or nil
+          if cur_orig and cur_orig == disk_cur.pending_push_sha then
+            recheck_blocked = { landed = true }
+            return false, "prior pending push already landed on origin_repo"
+          end
+        end
+        local ok2, r2, d2 = delivery.check(cfg, rdir, disk_cur, { ignore_pending_push = true, now_epoch = now_ts })
+        if not ok2 or not d2 or d2.target_sha ~= target_sha then
+          recheck_blocked = { reasons = r2 or { "交付前控制状态或目标提交已变更" }, detail = d2 or {} }
+          return false, "delivery check invalidated by concurrent control update"
+        end
+        disk_cur.busy_seconds = math.max(tonumber(disk_cur.busy_seconds) or 0, tonumber(merged_st.busy_seconds) or 0)
+        disk_cur.pending_push_sha = target_sha
+        disk_cur.pending_push_token = push_token
+        disk_cur.pending_push_owner = push_owner
+        return true, nil, disk_cur
+      end,
+    })
+    if not ok_pre then
+      st.pending_push_sha = nil
+      st.pending_push_token = nil
+      st.pending_push_owner = nil
+      if recheck_blocked then
+        if recheck_blocked.landed then
+          return reconcile_pending_push(ctx)
+        end
+        if recheck_blocked.terminal or recheck_blocked.push_in_progress then
+          return st.stage == "done"
+        end
+        local codes2 = (recheck_blocked.detail and recheck_blocked.detail.codes) or {}
+        if codes2.unfinished_tasks and not st.freeze_dispatch and not st.conductor_paused then
+          st.stage = "working"
+          state.clear_waiting(st)
+          save_existing_state(ctx)
+        elseif not st.waiting_human then
+          set_delivery_block_waiting(ctx, recheck_blocked.reasons, recheck_blocked.detail)
+        end
+        return false
+      end
+      -- Conditional save failed due to missing/unreadable/corrupt state.json or lock/write error:
+      -- abort any further unconditional saves in this reconcile tick so stale memory cannot overwrite disk!
+      ctx._abort_reconcile_save = true
+      local smsg = "推回前保存 state.json 失败，已中止推回: " .. tostring(err_pre)
+      add_unique_warning(st, smsg)
+      handoff.append_live_feed(rdir, "state_save_error", smsg)
+      return false
+    end
+
+    local function release_own_pending_push()
+      local ok_rel = state.save(rdir, st, {
+        require_lock = true,
+        before_write = function(_m, disk_cur)
+          if disk_cur.pending_push_token == push_token or (disk_cur.pending_push_token == nil and disk_cur.pending_push_sha == target_sha) then
+            disk_cur.pending_push_sha = nil
+            disk_cur.pending_push_token = nil
+            disk_cur.pending_push_owner = nil
+          end
+          return true, nil, disk_cur
+        end,
+      })
+      if not ok_rel then
+        st.pending_push_sha = nil
+        st.pending_push_token = nil
+        st.pending_push_owner = nil
+      end
+    end
+
+    -- Re-read authoritative disk state immediately before calling git push so any concurrent
+    -- freeze/abort/CR/plan update that arrived right after pre-push save cancels git push cleanly.
+    local fresh_st, fresh_err = state.load(rdir)
+    if not fresh_st then
+      ctx._abort_reconcile_save = true
+      local smsg = "推回前重读 state.json 失败，已中止推回: " .. tostring(fresh_err)
+      add_unique_warning(st, smsg)
+      handoff.append_live_feed(rdir, "state_save_error", smsg)
+      return false
+    end
+    if fresh_st.stage == "aborted" or fresh_st.stage == "done" or fresh_st.pushed_back == true then
+      release_own_pending_push()
+      local latest = state.load(rdir)
+      if latest then state.merge_control_updates(latest, st) end
+      return st.stage == "done"
+    end
+    if fresh_st.pending_push_sha ~= target_sha or fresh_st.pending_push_token ~= push_token then
+      state.merge_control_updates(fresh_st, st)
+      return false
+    end
+    local ok_f, r_f, d_f = delivery.check(cfg, rdir, fresh_st, { ignore_pending_push = true, now_epoch = now_epoch(ctx) })
+    if not ok_f or not d_f or d_f.target_sha ~= target_sha then
+      release_own_pending_push()
+      local latest = state.load(rdir)
+      if latest then state.merge_control_updates(latest, st) end
+      local codes_f = (d_f and d_f.codes) or {}
+      if codes_f.unfinished_tasks and not st.freeze_dispatch and not st.conductor_paused then
+        st.stage = "working"
+        state.clear_waiting(st)
+        save_existing_state(ctx)
+      elseif not st.waiting_human and not st.freeze_dispatch and not st.conductor_paused and st.stage ~= "aborted" then
+        set_delivery_block_waiting(ctx, r_f or { "交付前控制状态或目标提交已变更" }, d_f or {})
+      end
+      return false
+    end
+
+    local pb_ok, pb_err = git.push_back_to_origin(st.clone_dir, st.branch, target_sha, st.origin_repo)
+    local orig_sha = st.origin_repo and git.ref_sha(st.origin_repo, "refs/heads/" .. st.branch) or nil
+    if pb_ok and orig_sha == target_sha then
+      return complete_pushed_delivery(ctx, target_sha, false)
+    elseif not pb_ok and orig_sha == target_sha then
+      return complete_pushed_delivery(ctx, target_sha, true)
+    else
+      local fail_reason = pb_ok
+        and string.format(
+          "push-back verification failed: origin_repo refs/heads/%s is %s (expected %s)",
+          tostring(st.branch), tostring(orig_sha), tostring(target_sha)
+        )
+        or tostring(pb_err)
+      release_own_pending_push()
+      -- Re-verify latest disk control state after push failure so a concurrent abort,
+      -- freeze, or newly added task is NEVER overwritten back to summary/acceptance!
+      if not reload_disk_state_or_abort(ctx, "post-push-failure ") then
+        return false
+      end
+      if st.stage == "aborted" or st.stage == "done" or st.pushed_back == true then
+        return st.stage == "done"
+      end
+      local ok_after, r_after, d_after = delivery.check(cfg, rdir, st, { now_epoch = now_epoch(ctx) })
+      if not ok_after then
+        local codes_a = (d_after and d_after.codes) or {}
+        if codes_a.push_in_progress then
+          return false
+        end
+        if codes_a.unfinished_tasks and not st.freeze_dispatch and not st.conductor_paused then
+          st.stage = "working"
+          if not st.waiting_human then
+            state.clear_waiting(st)
+          end
+          save_existing_state(ctx)
+          return false
+        end
+        if st.freeze_dispatch or st.conductor_paused or st.waiting_human then
+          return false
+        end
+        set_delivery_block_waiting(ctx, r_after, d_after)
+        return false
+      end
+      push_fail_warning = "auto push-back failed: " .. fail_reason
+    end
+  end
+
+  local summary_hint = st.summary_path or util.join_path(st.docs_dir or ("docs/" .. st.work), "03-summary.md")
+  local stats = dag.completion_stats(st)
+  local scope_prefix = stats.skipped > 0
+    and string.format(
+      "Partial delivery ready (%d/%d done, %d skipped: %s)",
+      stats.done, stats.total, stats.skipped, table.concat(stats.skipped_ids, ", ")
+    )
+    or "All tasks completed"
+  local accept_msg = delivery.has_valid_summary(st)
+    and (scope_prefix .. "; review " .. tostring(summary_hint) .. " and approve push-back/merge")
+    or (scope_prefix .. " (missing summary accepted by user); approve push-back/merge")
+
+  local accept_aborted = false
+  local ok_acc_save = save_existing_state(ctx, {
+    before_write = function(merged_st, disk_cur)
+      if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+        accept_aborted = true
+        return false, "control state changed to " .. tostring(disk_cur.stage)
+      end
+      local ok_cur = delivery.check(cfg, rdir, disk_cur, { now_epoch = now_epoch(ctx) })
+      if not ok_cur then
+        accept_aborted = true
+        return false, "delivery check no longer satisfied before entering acceptance wait"
+      end
+      disk_cur.busy_seconds = math.max(tonumber(disk_cur.busy_seconds) or 0, tonumber(merged_st.busy_seconds) or 0)
+      if push_fail_warning then
+        add_unique_warning(disk_cur, push_fail_warning)
+      end
+      disk_cur.stage = "summary"
+      state.set_waiting(disk_cur, "acceptance", accept_msg, { "abort" }, nil)
+      return true, nil, disk_cur
+    end,
+  })
+  if not ok_acc_save then
+    if accept_aborted then
+      local latest = state.load(rdir)
+      if latest then state.merge_control_updates(latest, st) end
+    end
+    return false
+  end
+
+  -- Only pop modal UI picker if interactive Discuss Conductor is unavailable;
+  -- share the exact same persisted `last_fallback_alert_key` as `handoff.notify_conductor_if_needed`
+  -- so the end-of-tick notification pass and subsequent daemon restarts NEVER pop a duplicate alert!
+  if not handoff.is_discuss_alive(st) then
+    handoff.trigger_direct_user_alert(cfg, rdir, st, "nodiscuss:acceptance:" .. tostring(st.summary_path or "done"))
+  end
+  return true
+end
+
+local function handle_summary_done(ctx, run_rec, parsed_out)
+  -- Backwards-compatible 2-arg call support: handle_summary_done(ctx, parsed_out)
+  if parsed_out == nil and type(run_rec) == "table" and run_rec.phase == nil and (run_rec.text ~= nil or run_rec.ok ~= nil) then
+    parsed_out = run_rec
+    run_rec = nil
+  end
+  local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
+  if not reload_disk_state_or_abort(ctx, "handle_summary_done ") then
+    return
+  end
+  if st.stage == "aborted" or st.stage == "done" or st.pushed_back == true then
+    return
+  end
+
   local summary_rel = util.join_path(st.docs_dir or ("docs/" .. st.work), "03-summary.md")
   local summary_abs = util.join_path(st.clone_dir, summary_rel)
   local archive_summary = util.join_path(rdir, "03-summary.md")
-  if parsed_out.text and util.trim(parsed_out.text) ~= "" then
-    local clean_summary = util.strip_trailing_whitespace(parsed_out.text)
-    if clean_summary ~= "" and not util.ends_with(clean_summary, "\n") then
-      clean_summary = clean_summary .. "\n"
-    end
-    util.atomic_write(summary_abs, clean_summary)
-    util.atomic_write(archive_summary, clean_summary)
-    git.commit_files_in_clone(st.clone_dir, { summary_rel }, "docs: add workflow acceptance summary")
-  end
+  local finished_key = run_rec and run_rec._run_key or nil
 
-  local want_auto_push = cfg.settings
-    and cfg.settings.auto_push_back_on_complete == true
-    and (cfg.settings.auto_prompt_on_complete ~= false or cfg.settings.force_auto_push_back == true)
-
-  if want_auto_push and st.is_git ~= false and st.cloned and st.clone_dir then
-    local pb_ok, pb_err = git.push_back_to_origin(st.clone_dir, st.branch)
-    if pb_ok then
-      st.summary_path = util.file_exists(archive_summary) and archive_summary or summary_abs
-      st.pushed_back = true
-      st.completed_epoch = now_epoch(ctx)
-      st.stage = "done"
-      state.clear_waiting(st)
-      state.record_event(st, "pushed_back", "auto-pushed branch " .. st.branch .. " to origin repo " .. tostring(st.origin_repo))
-      handoff.append_live_feed(rdir, "done", "all tasks completed & branch " .. tostring(st.branch) .. " pushed to local origin repo")
-      if st.session_id and st.discuss_block_id and cfg.settings.notify_conductor_on_gate ~= false and cfg.settings.auto_prompt_on_complete ~= false then
-        st.pending_completion_notify = true
+  local function fail_summary(reason)
+    local attempt = tonumber(run_rec and run_rec.attempt) or 1
+    local blocked_terminal = false
+    if attempt < 2 then
+      local ok_fs = save_existing_state(ctx, {
+        before_write = function(merged_st, disk_cur)
+          if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+            blocked_terminal = true
+            return false, "control state changed to " .. tostring(disk_cur.stage)
+          end
+          disk_cur.busy_seconds = math.max(tonumber(disk_cur.busy_seconds) or 0, tonumber(merged_st.busy_seconds) or 0)
+          if finished_key and type(disk_cur.active_runs) == "table" then
+            disk_cur.active_runs[finished_key] = nil
+          end
+          disk_cur.summary_path = nil
+          disk_cur.stage = "summary"
+          state.record_event(disk_cur, "transient_retry", string.format("summary failed (%s); auto-retrying attempt 2/2", tostring(reason)))
+          return true, nil, disk_cur
+        end,
+      })
+      if not ok_fs then
+        if blocked_terminal then
+          local latest = state.load(rdir)
+          if latest then state.merge_control_updates(latest, st) end
+        end
+        return
       end
-      state.save(rdir, st)
-      if st.pending_completion_notify then
-        pcall(handoff.notify_conductor_completion, cfg, rdir, st)
-      end
+      handoff.append_live_feed(rdir, "transient_retry", string.format("retrying summary attempt 2/2: %s", tostring(reason)))
+      spawn_wrapped_run(ctx, {
+        role = (run_rec and run_rec.role) or "summary",
+        phase = "summary",
+        round = (run_rec and run_rec.round) or 1,
+        attempt = attempt + 1,
+        cwd = (run_rec and run_rec.cwd) or st.clone_dir,
+        access = "read-only",
+        prompt = (run_rec and run_rec.prompt) or build_summary_prompt(cfg, rdir, st),
+      })
       return
-    else
-      st.warnings[#st.warnings + 1] = "auto push-back failed: " .. tostring(pb_err)
+    end
+    local msg = "汇总报告生成/归档失败: " .. tostring(reason)
+    local ok_fs2 = save_existing_state(ctx, {
+      before_write = function(merged_st, disk_cur)
+        if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+          blocked_terminal = true
+          return false, "control state changed to " .. tostring(disk_cur.stage)
+        end
+        disk_cur.busy_seconds = math.max(tonumber(disk_cur.busy_seconds) or 0, tonumber(merged_st.busy_seconds) or 0)
+        if finished_key and type(disk_cur.active_runs) == "table" then
+          disk_cur.active_runs[finished_key] = nil
+        end
+        disk_cur.summary_path = nil
+        disk_cur.stage = "summary"
+        state.set_waiting(disk_cur, "summary_failed", msg, { "retry", "accept", "abort" }, nil)
+        return true, nil, disk_cur
+      end,
+    })
+    if ok_fs2 then
+      handoff.append_live_feed(rdir, "summary_failed", msg)
+    elseif blocked_terminal then
+      local latest = state.load(rdir)
+      if latest then state.merge_control_updates(latest, st) end
     end
   end
 
-  st.summary_path = summary_abs
-  st.stage = "summary"
-  state.set_waiting(st, "acceptance", "All tasks completed; review " .. summary_rel .. " and approve push-back/merge", { "abort" }, nil)
-  state.save(rdir, st)
+  local raw_text = parsed_out and parsed_out.text
+  if type(raw_text) ~= "string" or util.trim(raw_text) == "" then
+    return fail_summary("汇总正文为空")
+  end
 
-  -- Only pop modal UI picker if interactive Discuss Conductor is unavailable;
-  -- when Discuss is alive, `notify_conductor_if_needed` routes acceptance cleanly through the Conductor!
-  local discuss_alive = st.session_id and st.discuss_block_id and rexc.block_exists(st.discuss_block_id, st.session_id)
-  if not discuss_alive and cfg.settings and cfg.settings.auto_prompt_on_complete ~= false then
-    local rex_bin = (os.getenv("HOME") or "") .. "/.local/bin/rex"
-    if not util.file_exists(rex_bin) then rex_bin = "rex" end
-    pcall(function()
-      rex.exec.start({ rex_bin, "do", "wf_acceptance_prompt", "run_dir=" .. rdir }, { detach = true })
-    end)
+  local clean_summary = delivery.ensure_summary_audit_sections(st, raw_text)
+  if clean_summary == "" then
+    return fail_summary("汇总正文去空白后为空")
+  end
+
+  if st.is_git ~= false and st.cloned and st.clone_dir then
+    local chk, chk_err = git.check_checked_out_branch(st.clone_dir, st.branch)
+    if not chk then
+      return fail_summary("提交汇总前工作树分支校验失败: " .. tostring(chk_err))
+    end
+  end
+
+  local ok_w1, err_w1 = util.atomic_write(summary_abs, clean_summary)
+  if not ok_w1 then
+    return fail_summary("写入 clone 汇总文件失败: " .. tostring(err_w1))
+  end
+
+  local ok_w2, err_w2 = util.atomic_write(archive_summary, clean_summary)
+  if not ok_w2 then
+    return fail_summary("写入缓存汇总文件失败: " .. tostring(err_w2))
+  end
+
+  local csha, cerr = git.commit_files_in_clone(st.clone_dir, { summary_rel }, "docs: add workflow acceptance summary")
+  if not csha then
+    return fail_summary("提交汇总文件失败: " .. tostring(cerr))
+  end
+
+  local resolved_summary_path = util.file_exists(archive_summary) and archive_summary or summary_abs
+  local sum_terminal = false
+  local ok_sum_save = save_existing_state(ctx, {
+    before_write = function(merged_st, disk_cur)
+      if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+        sum_terminal = true
+        return false, "control state changed to " .. tostring(disk_cur.stage)
+      end
+      disk_cur.busy_seconds = math.max(tonumber(disk_cur.busy_seconds) or 0, tonumber(merged_st.busy_seconds) or 0)
+      if finished_key and type(disk_cur.active_runs) == "table" then
+        disk_cur.active_runs[finished_key] = nil
+      end
+      disk_cur.summary_path = resolved_summary_path
+      if disk_cur.stage ~= "working" or dag.all_done(disk_cur) then
+        disk_cur.stage = "summary"
+      end
+      return true, nil, disk_cur
+    end,
+  })
+  if not ok_sum_save then
+    if sum_terminal then
+      local latest = state.load(rdir)
+      if latest then state.merge_control_updates(latest, st) end
+    end
+    return
+  end
+
+  if st.stage == "summary" then
+    finalize_delivery(ctx)
   end
 end
 
 local function handle_run_finished(ctx, run_key, meta)
   local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
-  -- Sync latest control-plane state so preemption markers and conductor overrides are visible
-  local disk_st = state.load(rdir)
-  if disk_st then
-    state.merge_control_updates(disk_st, st)
+  -- Sync latest control-plane state so preemption markers, aborts, and conductor overrides are visible;
+  -- abort cleanly if state.json is missing or corrupt rather than overwriting it from stale memory.
+  if not reload_disk_state_or_abort(ctx, "handle_run_finished ") then
+    return
   end
 
   local run_rec = st.active_runs[run_key]
   if not run_rec then return end
+  run_rec._run_key = run_key
   st.active_runs[run_key] = nil
+
+  local should_close_worker = (not cfg.settings or cfg.settings.auto_close_finished_workers ~= false)
+  if st.stage == "aborted" or st.stage == "done" then
+    if run_rec.block_id and should_close_worker then
+      pcall(rexc.close_block, st.session_id, run_rec.block_id)
+    end
+    return
+  end
 
   -- If this was an old-conductor call (triage / summary / plan) preempted during a conductor switch,
   -- immediately re-dispatch it under the NEW conductor with zero round penalty!
@@ -1622,9 +2432,8 @@ local function handle_run_finished(ctx, run_key, meta)
 
   local raw_log = util.read_file(run_rec.log_path or "") or ""
   -- Auto-close finished headless background blocks once their log & output file are safely read,
-  -- keeping the Rex session clutter-free and avoiding server block limits (skip if revealed on `blocked` or disabled in tests).
+  -- controlled solely by auto_close_finished_workers (decoupled from auto_prompt_on_complete).
   local should_close_worker = (not cfg.settings or cfg.settings.auto_close_finished_workers ~= false)
-    and (not cfg.settings or cfg.settings.auto_prompt_on_complete ~= false or cfg.settings.force_close_workers == true)
   if run_rec.block_id and should_close_worker and st.waiting_kind ~= "blocked" then
     pcall(rexc.close_block, st.session_id, run_rec.block_id)
   end
@@ -1789,11 +2598,27 @@ local function handle_run_finished(ctx, run_key, meta)
         contract_version = run_rec.contract_version,
       })
     else
-      if run_rec.task_id and st.tasks[run_rec.task_id] then
-        st.tasks[run_rec.task_id].status = "waiting"
+      if run_rec.phase == "summary" then
+        st.summary_path = nil
+        st.stage = "summary"
+        local smsg = "汇总报告生成失败: " .. msg
+        state.set_waiting(st, "summary_failed", smsg, { "retry", "accept", "abort" }, nil)
+        handoff.append_live_feed(rdir, "summary_failed", smsg)
+        save_existing_state(ctx, {
+          before_write = function(merged_st, disk_cur)
+            if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+              return false, "terminal state"
+            end
+            return true, nil, merged_st
+          end,
+        })
+      else
+        if run_rec.task_id and st.tasks[run_rec.task_id] then
+          st.tasks[run_rec.task_id].status = "waiting"
+        end
+        state.set_waiting(st, "error", msg, { "retry", "escalate", "skip", "abort" }, run_rec.task_id)
+        state.save(rdir, st)
       end
-      state.set_waiting(st, "error", msg, { "retry", "escalate", "skip", "abort" }, run_rec.task_id)
-      state.save(rdir, st)
     end
     return
   end
@@ -1805,7 +2630,7 @@ local function handle_run_finished(ctx, run_key, meta)
   elseif run_rec.phase == "triage" then
     handle_triage_done(ctx, run_rec, parsed)
   elseif run_rec.phase == "summary" then
-    handle_summary_done(ctx, parsed)
+    handle_summary_done(ctx, run_rec, parsed)
   else
     state.save(rdir, st)
   end
@@ -1813,14 +2638,24 @@ end
 
 function M.reconcile_once(ctx)
   local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
-  -- Sync any external control-plane updates (override / CR / resume_conductor / resolve) immediately
-  local disk_st = state.load(rdir)
-  if disk_st then
-    state.merge_control_updates(disk_st, st)
+  ctx._abort_reconcile_save = nil
+  -- Sync any external control-plane updates (override / CR / resume_conductor / resolve) immediately;
+  -- abort cleanly if state.json is missing or corrupt rather than overwriting disk from stale memory.
+  if not reload_disk_state_or_abort(ctx, "reconcile_once ") then
+    return
   end
   -- Check any pending conductor handover ACK (closes old Discuss pane once ACK arrives)
   if st.pending_handover then
     handoff.reconcile_pending_handover(rdir, st)
+  end
+  if st.stage == "aborted" then
+    return
+  end
+  if st.stage == "done" then
+    if st.pending_completion_notify then
+      pcall(handoff.notify_conductor_completion, cfg, rdir, st)
+    end
+    return
   end
   if st.is_git == false or not st.clone_dir or st.cloned == false then
     return
@@ -1883,6 +2718,9 @@ function M.reconcile_once(ctx)
 
   for _, f in ipairs(finished) do
     handle_run_finished(ctx, f.key, f.meta)
+    if ctx._abort_reconcile_save or st.stage == "aborted" or st.stage == "done" then
+      return
+    end
   end
 
   -- 1b. Check if any interactive Escalate TUI pane exited -> automatically resume deterministic tests & review!
@@ -1962,10 +2800,44 @@ function M.reconcile_once(ctx)
     end
   end
 
-  -- Recover orphaned `summary` stage if daemon restarted before summary finished
-  if st.stage == "summary" and count_active_runs(st) == 0 and not st.waiting_human and not st.conductor_paused and not st.pushed_back and not st.budget_blocked_run then
-    st.stage = "working"
-    state.save(rdir, st)
+  -- Reconcile any persisted pending_push_sha reservation (landed recovery or stale owner cleanup)
+  -- without ever executing git push again if already landed.
+  if reconcile_pending_push(ctx) then
+    return
+  end
+  if ctx._abort_reconcile_save or st.stage == "aborted" or st.stage == "done" then
+    return
+  end
+
+  -- Recover orphaned `summary` stage if daemon restarted before summary finished,
+  -- recover legacy `waiting_kind="acceptance"` runs lacking an acceptance baseline SHA,
+  -- OR finalize delivery immediately when summary already succeeded or `summary_failed` was accepted.
+  if st.stage == "summary" and count_active_runs(st) == 0 and not st.conductor_paused and not st.freeze_dispatch and not st.pushed_back and not st.budget_blocked_run then
+    local has_acc_baseline = delivery.validate_acceptance_baseline_sha(st)
+    if not has_acc_baseline and (not st.waiting_human or st.waiting_kind == "acceptance") then
+      -- Legacy summary-stage state (including old waiting_kind="acceptance" parked for manual push-back)
+      -- lacking a valid acceptance baseline: clear stale acceptance wait and fall back to working
+      -- so baseline SHA (and test_cmd / not_configured result) is established before delivery.
+      if st.waiting_human and st.waiting_kind == "acceptance" then
+        state.clear_waiting(st)
+        st.last_conductor_notify_key = nil
+        st.conductor_notify_state = nil
+        st.last_fallback_alert_key = nil
+        state.record_event(st, "legacy_acceptance_recovery", "cleared stale legacy acceptance wait lacking baseline SHA to re-run acceptance")
+      end
+      st.stage = "working"
+      if not save_existing_state(ctx) then return end
+    elseif not st.waiting_human then
+      if delivery.has_valid_summary(st) or delivery.is_summary_failed_accepted(st) then
+        finalize_delivery(ctx)
+        if ctx._abort_reconcile_save or st.stage == "aborted" or st.stage == "done" then
+          return
+        end
+      else
+        st.stage = "working"
+        if not save_existing_state(ctx) then return end
+      end
+    end
   end
 
   -- 1d. Resume any run-level or task-level step previously blocked by budget after extend_budget,
@@ -1976,19 +2848,24 @@ function M.reconcile_once(ctx)
       local resume_opts = util.deepcopy(st.budget_blocked_run)
       local bphase = resume_opts.phase or resume_opts.role
       if bphase == "summary" then
-        if not dag.all_done(st) then
+        local stats = dag.completion_stats(st)
+        local base_ok = delivery.validate_acceptance_baseline_sha(st)
+        local post_ok = base_ok and delivery.check_post_acceptance_changes(st)
+        local acc_ok = base_ok and (delivery.is_acceptance_passed(st.acceptance) or delivery.is_acceptance_accepted(st))
+        if not dag.all_done(st) or stats.done == 0 then
           st.budget_blocked_run = nil
           if st.stage == "summary" then st.stage = "working" end
           state.save(rdir, st)
+        elseif stats.skipped > 0 and not delivery.is_partial_delivery_accepted(st, stats) then
+          st.budget_blocked_run = nil
+          st.stage = "working"
+          state.save(rdir, st)
+        elseif not base_ok or not post_ok or not acc_ok then
+          st.budget_blocked_run = nil
+          st.stage = "working"
+          state.save(rdir, st)
         elseif count_active_runs(st) == 0 and not st.conductor_paused then
-          resume_opts.prompt = string.format(
-            "Generate the final Markdown acceptance report for run %s.\nState file: `%s`\nSpec: `%s`\nClone dir: `%s`\nBranch: `%s`\nInclude task matrix, verification evidence, ALL rejected review findings with reasons, scope drift, lockfile changes, and merge recommendations.",
-            st.run_id,
-            state.state_path(rdir),
-            tostring(st.spec_path or ""),
-            tostring(st.clone_dir or ""),
-            tostring(st.branch or "")
-          )
+          resume_opts.prompt = build_summary_prompt(cfg, rdir, st)
           resume_opts._resuming_budget_blocked = true
           spawn_wrapped_run(ctx, resume_opts)
         end
@@ -2136,41 +3013,232 @@ function M.reconcile_once(ctx)
       dispatch_code(ctx, tid, nil, nil)
     end
 
-    -- 3. Check all tasks complete -> launch summary (HOLD if conductor is paused on quota or frozen!)
-    if not st.conductor_paused and not st.freeze_dispatch and dag.all_done(st) and count_active_runs(st) == 0 and st.stage ~= "summary" and st.stage ~= "done" then
-      st.stage = "summary"
-      state.save(rdir, st)
+    -- 3. Check all tasks complete -> enforce delivery gates -> full acceptance test -> summary
+    if not st.conductor_paused and not st.freeze_dispatch and not st.waiting_human and dag.all_done(st) and count_active_runs(st) == 0 and st.stage ~= "summary" and st.stage ~= "done" then
+      local stats = dag.completion_stats(st)
+      if stats.done == 0 then
+        local msg = string.format("没有任何任务完成（已完成 0/%d，跳过 %d），不能生成汇总或推回", stats.total, stats.skipped)
+        state.set_waiting(st, "nothing_delivered", msg, { "retry", "abort" }, nil)
+        handoff.append_live_feed(rdir, "nothing_delivered", msg)
+        save_existing_state(ctx)
+      elseif stats.skipped > 0 and not delivery.is_partial_delivery_accepted(st, stats) then
+        local msg = string.format(
+          "存在被跳过的任务（已完成 %d/%d，跳过 %d: %s），需确认接受部分交付 (action=accept) 或重跑跳过任务 (action=retry) 后才能继续验收与推回",
+          stats.done, stats.total, stats.skipped, table.concat(stats.skipped_ids, ", ")
+        )
+        state.set_waiting(st, "partial_delivery", msg, { "retry", "accept", "abort" }, nil)
+        handoff.append_live_feed(rdir, "partial_delivery", msg)
+        save_existing_state(ctx)
+      else
+        local acc = type(st.acceptance) == "table" and st.acceptance or nil
+        local has_valid_baseline = delivery.validate_acceptance_baseline_sha(st)
+        local acceptance_ready = false
 
-      -- Optional full acceptance test in clone_dir
-      local pcfg = config.load_project_config(cfg, st.project)
-      if pcfg and pcfg.test_cmd then
-        run_shell_check_timed(ctx, st.clone_dir, pcfg.test_cmd, util.join_path(rdir, "acceptance-test.log"), 900)
+        if has_valid_baseline then
+          -- Existing valid acceptance baseline: NEVER silently overwrite it on post-acceptance non-docs commits!
+          -- Halt at delivery_blocked and require explicit user `retry` to establish a new baseline.
+          local acc_post_ok, acc_post_err = delivery.check_post_acceptance_changes(st)
+          if not acc_post_ok then
+            local msg = "不满足交付条件: " .. tostring(acc_post_err or "验收之后需求分支存在 docs_dir 以外的改动")
+            state.set_waiting(st, "delivery_blocked", msg, { "retry", "abort" }, nil)
+            handoff.append_live_feed(rdir, "delivery_blocked", msg)
+            save_existing_state(ctx)
+          else
+            local pass_ok, pass_err = delivery.is_acceptance_passed(acc)
+            if pass_ok or delivery.is_acceptance_accepted(st) then
+              acceptance_ready = true
+            else
+              local msg
+              local wopts = { "retry", "accept", "abort" }
+              if acc.status == "branch_error" then
+                msg = "验收前工作树分支/工作区校验失败: " .. tostring(acc.error or "branch error")
+                wopts = { "retry", "abort" }
+              elseif acc.status == "config_error" then
+                msg = "项目配置 project.toml 解析失败: " .. tostring(acc.error or "parse error")
+              elseif acc.timed_out or acc.status == "timeout" then
+                msg = string.format("全量验收测试超时 (cmd=%s, log=%s)", tostring(acc.cmd or "-"), tostring(acc.log_path or "-"))
+              elseif acc.ok == false or acc.status == "failed" then
+                msg = string.format("全量验收测试失败 (exit=%s, cmd=%s, log=%s)", tostring(acc.exit_code or "-"), tostring(acc.cmd or "-"), tostring(acc.log_path or "-"))
+              else
+                msg = "验收记录不完整或状态矛盾: " .. tostring(pass_err)
+              end
+              state.set_waiting(st, "acceptance_failed", msg, wopts, nil)
+              handoff.append_live_feed(rdir, "acceptance_failed", msg)
+              save_existing_state(ctx)
+            end
+          end
+        else
+          -- Verify clone checked-out branch, HEAD, and working-tree cleanliness (no uncommitted changes outside docs_dir)
+          -- before running acceptance so test_cmd strictly validates the committed demand branch SHA.
+          local chk, chk_err = git.check_checked_out_branch(st.clone_dir, st.branch)
+          local dirty_files, dirty_err = nil, nil
+          local dirty_outside = {}
+          if chk then
+            dirty_files, dirty_err = git.list_dirty_paths(st.clone_dir)
+            if dirty_files then
+              local docs_dir = st.docs_dir or ("docs/" .. tostring(st.work or ""))
+              for _, f in ipairs(dirty_files) do
+                if not delivery.is_path_in_docs_dir(f, docs_dir) then
+                  dirty_outside[#dirty_outside + 1] = f
+                end
+              end
+            end
+          end
+          if not chk or not dirty_files or #dirty_outside > 0 then
+            local err_msg
+            if not chk then
+              err_msg = "验收前工作树分支校验失败: " .. tostring(chk_err)
+            elseif not dirty_files then
+              err_msg = "验收前工作树状态校验失败: " .. tostring(dirty_err)
+            else
+              err_msg = string.format(
+                "验收前工作树存在 docs_dir (%s) 以外的未提交改动，无法确认待验收代码与目标提交一致: %s",
+                tostring(st.docs_dir or ("docs/" .. tostring(st.work or ""))),
+                table.concat(dirty_outside, ", ")
+              )
+            end
+            st.acceptance = {
+              status = "branch_error",
+              ok = false,
+              configured = false,
+              cmd = nil,
+              exit_code = nil,
+              timed_out = false,
+              branch_sha = nil,
+              log_path = nil,
+              error = err_msg,
+              at = util.now_iso(),
+            }
+            state.set_waiting(st, "acceptance_failed", err_msg, { "retry", "abort" }, nil)
+            handoff.append_live_feed(rdir, "acceptance_failed", err_msg)
+            save_existing_state(ctx)
+          else
+            local cur_sha = chk.branch_sha
+            -- Run (or re-run) full acceptance check now
+            local pcfg, pcfg_err, pcfg_path = config.load_project_config(cfg, st.project)
+            if not pcfg or (pcfg.test_cmd ~= nil and type(pcfg.test_cmd) ~= "string") then
+              local err_msg = (not pcfg)
+                and ("项目配置 project.toml 解析失败: " .. tostring(pcfg_err or "invalid TOML"))
+                or ("项目配置 project.toml 中 test_cmd 类型无效: " .. type(pcfg.test_cmd))
+              st.acceptance = {
+                status = "config_error",
+                ok = false,
+                configured = false,
+                cmd = nil,
+                exit_code = nil,
+                timed_out = false,
+                branch_sha = cur_sha,
+                log_path = nil,
+                config_path = pcfg_path,
+                error = err_msg,
+                at = util.now_iso(),
+              }
+              state.set_waiting(st, "acceptance_failed", err_msg, { "retry", "accept", "abort" }, nil)
+              handoff.append_live_feed(rdir, "acceptance_failed", err_msg)
+              save_existing_state(ctx)
+            elseif pcfg.test_cmd == nil or util.trim(pcfg.test_cmd) == "" then
+              st.acceptance = {
+                status = "not_configured",
+                ok = true,
+                configured = false,
+                cmd = nil,
+                exit_code = nil,
+                timed_out = false,
+                branch_sha = cur_sha,
+                log_path = nil,
+                at = util.now_iso(),
+              }
+              add_unique_warning(st, "未配置全量测试 (project.toml 未设置 test_cmd)，跳过全量验收测试")
+              state.record_event(st, "acceptance_not_configured", "未配置全量测试 (project.toml 未设置 test_cmd)", { branch_sha = cur_sha })
+              if save_existing_state(ctx) then
+                acceptance_ready = true
+              end
+            else
+              local acc_log = util.join_path(rdir, "acceptance-test.log")
+              local tr, terr = run_shell_check_timed(ctx, st.clone_dir, pcfg.test_cmd, acc_log, 900)
+              if not tr then
+                tr = {
+                  ok = false,
+                  exit_code = -1,
+                  timed_out = false,
+                  output = tostring(terr or "failed to execute acceptance test"),
+                  log_path = acc_log,
+                }
+              end
+              st.acceptance = {
+                status = tr.ok and "passed" or (tr.timed_out and "timeout" or "failed"),
+                ok = (tr.ok == true),
+                configured = true,
+                cmd = pcfg.test_cmd,
+                exit_code = tr.exit_code,
+                timed_out = (tr.timed_out == true),
+                branch_sha = cur_sha,
+                log_path = tr.log_path or acc_log,
+                at = util.now_iso(),
+              }
+              if not tr.ok then
+                local msg = tr.timed_out
+                  and string.format("全量验收测试超时 (cmd=%s, log=%s)", tostring(pcfg.test_cmd), tostring(st.acceptance.log_path))
+                  or string.format("全量验收测试失败 (exit=%s, cmd=%s, log=%s)", tostring(tr.exit_code), tostring(pcfg.test_cmd), tostring(st.acceptance.log_path))
+                state.set_waiting(st, "acceptance_failed", msg, { "retry", "accept", "abort" }, nil)
+                handoff.append_live_feed(rdir, "acceptance_failed", msg)
+                save_existing_state(ctx)
+              else
+                state.record_event(st, "acceptance_passed", "full acceptance test passed: " .. tostring(pcfg.test_cmd), {
+                  branch_sha = cur_sha,
+                  log_path = st.acceptance.log_path,
+                })
+                handoff.append_live_feed(rdir, "acceptance_passed", "full acceptance test passed")
+                if save_existing_state(ctx) then
+                  acceptance_ready = true
+                end
+              end
+            end
+          end
+        end
+
+        -- Refresh control-plane state after synchronous acceptance test before launching summary
+        if acceptance_ready and not ctx._abort_reconcile_save then
+          if not reload_disk_state_or_abort(ctx, "post-acceptance ") then
+            return
+          end
+          if st.stage ~= "aborted" and not st.freeze_dispatch and not st.conductor_paused and not st.waiting_human and dag.all_done(st) then
+            st.stage = "summary"
+            st.summary_path = nil
+            if save_existing_state(ctx, {
+              before_write = function(merged_st, disk_cur)
+                if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+                  return false, "control state changed to " .. tostring(disk_cur.stage)
+                end
+                return true, nil, merged_st
+              end,
+            }) then
+              spawn_wrapped_run(ctx, {
+                role = "summary",
+                phase = "summary",
+                round = 1,
+                cwd = st.clone_dir,
+                access = "read-only",
+                prompt = build_summary_prompt(cfg, rdir, st),
+              })
+            end
+          end
+        end
       end
-
-      local prompt = string.format(
-        "Generate the final Markdown acceptance report for run %s.\nState file: `%s`\nSpec: `%s`\nClone dir: `%s`\nBranch: `%s`\nInclude task matrix, verification evidence, ALL rejected review findings with reasons, scope drift, lockfile changes, and merge recommendations.",
-        st.run_id,
-        state.state_path(rdir),
-        tostring(st.spec_path or ""),
-        tostring(st.clone_dir or ""),
-        tostring(st.branch or "")
-      )
-      spawn_wrapped_run(ctx, {
-        role = "summary",
-        phase = "summary",
-        round = 1,
-        cwd = st.clone_dir,
-        access = "read-only",
-        prompt = prompt,
-      })
     end
   end
 
+  if ctx._abort_reconcile_save or st.stage == "aborted" then
+    return
+  end
+
   -- 3b. ZERO-SILENT-STOP WATCHDOG:
-  --     If NOTHING is running (`active_runs == 0` & no Escalate pane) and the project is NOT done/aborted,
+  --     If NOTHING is running (`active_runs == 0` & no Escalate pane & no live push in progress) and the project is NOT done/aborted,
   --     `waiting_human` MUST be true so Layer 4 proactively notifies the Conductor / User!
+  local has_active_push = delivery.inspect_pending_push(cfg, st, now_epoch(ctx)).active
   if count_active_runs(st) == 0
     and not has_active_escalate
+    and not has_active_push
     and not st.waiting_human
     and st.stage ~= "done"
     and st.stage ~= "aborted"
@@ -2331,9 +3399,14 @@ function M.run_daemon(cfg, rdir)
   local interval = (cfg.settings and cfg.settings.reconcile_interval_seconds) or 2
   local function tick()
     local ok, terr = xpcall(function()
-      -- Reload state in case an external action (wf_override / wf_cr / wf_resolve_gate) updated it
-      local fresh = state.load(rdir)
-      if fresh then ctx.st = fresh end
+      -- Reload state in case an external action (wf_override / wf_cr / wf_resolve_gate) updated it;
+      -- if state.json is missing or corrupt, do NOT continue running reconcile_once on stale memory.
+      local fresh, ferr = state.load(rdir)
+      if not fresh then
+        rex.log("error", "wf_daemon failed to load state.json: " .. tostring(ferr))
+        return
+      end
+      ctx.st = fresh
       if ctx.st.stage == "done" or ctx.st.stage == "aborted" then
         if ctx.st.stage == "done" and ctx.st.pending_completion_notify then
           pcall(handoff.notify_conductor_completion, cfg, rdir, ctx.st)

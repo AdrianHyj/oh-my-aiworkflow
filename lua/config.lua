@@ -235,18 +235,54 @@ end
 
 function M.load_project_config(cfg, project_name)
   local cache_root = util.expand_home((cfg.settings and cfg.settings.cache_root) or "~/.aiworkflow")
-  local path = util.join_path(cache_root, project_name, "project.toml")
-  if not util.file_exists(path) then
-    return {
-      base_branch = nil,
-      test_cmd = nil,
-      setup_cmd = nil,
-      docs_dir = nil,
-      copy_in = {},
-    }, path
+  local proj_dir = util.join_path(cache_root, project_name)
+  local path = util.join_path(proj_dir, "project.toml")
+  local raw, rerr = util.read_file(path)
+  if raw == nil then
+    local err_s = tostring(rerr or "")
+    local err_low = err_s:lower()
+    local is_enoent = err_low:find("no such file or directory", 1, true) ~= nil
+      or err_low:find("enoent", 1, true) ~= nil
+    if not is_enoent then
+      return nil, "failed to read " .. path .. ": " .. err_s, path
+    end
+    -- Positively verify that project.toml is genuinely absent (and NOT a broken symlink,
+    -- unreadable entry, or blocked by an unreadable/broken parent directory).
+    local probe_script = table.concat({
+      'p="$1"; d="$2"; root="$3"',
+      'if [ -L "$p" ]; then echo "BROKEN_SYMLINK"; exit 0; fi',
+      'if [ -e "$p" ]; then echo "UNREADABLE"; exit 0; fi',
+      'if [ -L "$d" ] && [ ! -d "$d" ]; then echo "DIR_BROKEN_SYMLINK"; exit 0; fi',
+      'if [ -e "$d" ]; then',
+      '  if [ ! -d "$d" ]; then echo "DIR_NOT_DIR"; exit 0; fi',
+      '  if [ ! -r "$d" ] || [ ! -x "$d" ]; then echo "DIR_UNREADABLE"; exit 0; fi',
+      '  echo "MISSING"; exit 0',
+      'fi',
+      'if [ -L "$root" ] && [ ! -d "$root" ]; then echo "ROOT_BROKEN_SYMLINK"; exit 0; fi',
+      'if [ -e "$root" ]; then',
+      '  if [ ! -d "$root" ]; then echo "ROOT_NOT_DIR"; exit 0; fi',
+      '  if [ ! -r "$root" ] || [ ! -x "$root" ]; then echo "ROOT_UNREADABLE"; exit 0; fi',
+      'fi',
+      'echo "MISSING"',
+    }, "\n")
+    local pr = rex.exec({ "sh", "-c", probe_script, "wf-cfg-probe", path, proj_dir, cache_root })
+    if not pr or not pr.ok then
+      return nil, "failed to verify project config path " .. path .. ": " .. tostring((pr and (pr.stderr or pr.stdout)) or err_s), path
+    end
+    local verdict = util.trim(pr.stdout or "")
+    if verdict == "MISSING" then
+      return {
+        base_branch = nil,
+        test_cmd = nil,
+        setup_cmd = nil,
+        docs_dir = nil,
+        copy_in = {},
+      }, path
+    end
+    return nil, string.format("failed to read %s (%s): %s", path, verdict ~= "" and verdict or "UNKNOWN", err_s), path
   end
-  local pcfg, err = M.load_toml_file(path)
-  if not pcfg then return nil, err end
+  local pcfg, err = M.parse_toml(raw)
+  if not pcfg then return nil, err, path end
   pcfg.copy_in = pcfg.copy_in or {}
   return pcfg, path
 end

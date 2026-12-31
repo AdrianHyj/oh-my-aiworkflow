@@ -22,6 +22,8 @@ end
 local config = require("config")
 local state = require("state")
 local util = require("util")
+local dag = require("dag")
+local delivery = require("delivery")
 
 local function load_cfg()
   return config.load_models(REPO_ROOT)
@@ -498,6 +500,41 @@ local function do_wf_resolve_gate(_ctx, args)
       { id = "extend_budget", title = "Extend budget (+1x invocations & active runtime)", subtitle = "Add another full quota and continue the blocked step", icon = "star" },
       { id = "abort", title = "Abort run", icon = "clock" },
     }
+  elseif st.waiting_kind == "acceptance_failed" then
+    if delivery.is_branch_error_acceptance(st) or not delivery.gate_allows_action(st, "accept") then
+      items = {
+        { id = "retry", title = "Retry acceptance after fixing clone branch/worktree", subtitle = "Ensure clone is on demand branch without dirty non-docs files, then re-run", icon = "terminal" },
+        { id = "abort", title = "Abort run", icon = "clock" },
+      }
+    else
+      items = {
+        { id = "retry", title = "Retry full acceptance test", subtitle = "Re-run project.toml test_cmd and config check", icon = "terminal" },
+        { id = "accept", title = "Accept failure & continue delivery", subtitle = "Record acceptance in state & summary, then proceed", icon = "star" },
+        { id = "abort", title = "Abort run", icon = "clock" },
+      }
+    end
+  elseif st.waiting_kind == "summary_failed" then
+    items = {
+      { id = "retry", title = "Retry summary generation & archive", subtitle = "Re-run summary agent and commit 03-summary.md", icon = "terminal" },
+      { id = "accept", title = "Accept missing summary & continue delivery", subtitle = "Record exception in state and allow delivery without summary", icon = "star" },
+      { id = "abort", title = "Abort run", icon = "clock" },
+    }
+  elseif st.waiting_kind == "partial_delivery" then
+    items = {
+      { id = "retry", title = "Retry skipped tasks", subtitle = "Re-queue skipped tasks as pending and resume execution", icon = "terminal" },
+      { id = "accept", title = "Accept partial delivery & continue", subtitle = "Confirm skipped tasks and proceed to acceptance/push-back", icon = "star" },
+      { id = "abort", title = "Abort run", icon = "clock" },
+    }
+  elseif st.waiting_kind == "nothing_delivered" then
+    items = {
+      { id = "retry", title = "Retry skipped tasks", subtitle = "Re-queue skipped tasks as pending and resume execution", icon = "terminal" },
+      { id = "abort", title = "Abort run (0 tasks completed; accept unavailable)", icon = "clock" },
+    }
+  elseif st.waiting_kind == "delivery_blocked" then
+    items = {
+      { id = "retry", title = "Re-run acceptance & summary", subtitle = "Re-verify demand branch changes before delivery", icon = "terminal" },
+      { id = "abort", title = "Abort run", icon = "clock" },
+    }
   else
     items = {
       { id = "retry", title = "Retry headless (resume/fresh)", icon = "terminal" },
@@ -600,7 +637,33 @@ end
 local function do_wf_push_back(_ctx, args)
   local cfg, cerr = load_cfg()
   if not cfg then error(cerr, 0) end
-  local rdir = args.run_dir or pick_run(cfg, "Select run to push back")
+  local rdir = args.run_dir
+  if not rdir then
+    local pushable = delivery.list_pushable_runs(cfg)
+    if #pushable == 0 then
+      error("no deliverable runs ready to push back", 0)
+    end
+    local items = {}
+    for _, entry in ipairs(pushable) do
+      local st = entry.state
+      local stats = entry.stats or {}
+      local prog = (stats.skipped or 0) > 0
+        and string.format("%d/%d done, %d skipped", stats.done or 0, stats.total or 0, stats.skipped or 0)
+        or string.format("%d/%d done", stats.done or 0, stats.total or 0)
+      items[#items + 1] = {
+        id = entry.rdir,
+        title = st.run_id,
+        subtitle = (st.branch or "") .. " · " .. (st.clone_dir or ""),
+        detail = prog,
+        icon = "branch",
+      }
+    end
+    rdir = rex.ui.pick{
+      title = "Select deliverable run to push back",
+      placeholder = "Filter deliverable runs…",
+      items = items,
+    }
+  end
   if not rdir then return end
   local pushed = run_wf({
     cmd = "push-back",
@@ -708,7 +771,16 @@ local function do_wf_gate_alert(ctx, args)
       icon = "clock",
     }
   elseif st.stage == "done" then
-    title = string.format("✓ %s · 已全部完成并推回原仓库 (%s)", tostring(st.run_id), tostring(st.branch or "-"))
+    local stats = dag.completion_stats(st)
+    if stats.skipped > 0 then
+      title = string.format(
+        "✓ %s · 部分交付已完成并推回原仓库 (%s，完成 %d/%d，跳过 %d: %s)",
+        tostring(st.run_id), tostring(st.branch or "-"),
+        stats.done, stats.total, stats.skipped, table.concat(stats.skipped_ids, ", ")
+      )
+    else
+      title = string.format("✓ %s · 已全部完成并推回原仓库 (%s)", tostring(st.run_id), tostring(st.branch or "-"))
+    end
     items[#items + 1] = { id = "cleanup", title = "清理临时工作目录 (~/aiw / ~/.aiworkflow)…", icon = "tag" }
     items[#items + 1] = { id = "jump", title = "跳转到该项目工作区", icon = "terminal" }
     items[#items + 1] = { id = "later", title = "知道了（保留现场）", icon = "clock" }
@@ -723,6 +795,41 @@ local function do_wf_gate_alert(ctx, args)
     items[#items + 1] = {
       id = "resolve_gate",
       title = "打开完整闸门菜单（追加预算 / 终止）…",
+      icon = "gear",
+    }
+    items[#items + 1] = { id = "jump", title = "跳转到该项目工作区查看现场", icon = "terminal" }
+    items[#items + 1] = { id = "later", title = "稍后处理", icon = "clock" }
+  elseif st.waiting_kind == "acceptance_failed" or st.waiting_kind == "summary_failed" or st.waiting_kind == "partial_delivery" or st.waiting_kind == "nothing_delivered" or st.waiting_kind == "delivery_blocked" then
+    title = string.format("⚠ %s · 交付把关暂停 [%s]: %s", tostring(st.run_id), tostring(st.waiting_kind), tostring(st.waiting_reason or "未通过交付把关"))
+    if st.waiting_kind == "partial_delivery" or st.waiting_kind == "nothing_delivered" then
+      items[#items + 1] = {
+        id = "retry",
+        title = "重跑被跳过的任务并继续执行",
+        icon = "terminal",
+      }
+    elseif delivery.is_branch_error_acceptance(st) then
+      items[#items + 1] = {
+        id = "retry",
+        title = "修复 clone 检出分支/工作树后重试验收",
+        icon = "terminal",
+      }
+    else
+      items[#items + 1] = {
+        id = "retry",
+        title = "重试对应步骤（重跑验收 / 汇总）",
+        icon = "terminal",
+      }
+    end
+    if delivery.gate_allows_action(st, "accept") then
+      items[#items + 1] = {
+        id = "accept",
+        title = "接受当前现状并继续交付（记录在 state 与汇总中）",
+        icon = "star",
+      }
+    end
+    items[#items + 1] = {
+      id = "resolve_gate",
+      title = "打开交付闸门处理菜单…",
       icon = "gear",
     }
     items[#items + 1] = { id = "jump", title = "跳转到该项目工作区查看现场", icon = "terminal" }
@@ -757,6 +864,10 @@ local function do_wf_gate_alert(ctx, args)
     return run_wf({ cmd = "resolve", repo_root = REPO_ROOT, run_dir = rdir, action = "resume_conductor" }, false)
   elseif choice == "extend_budget" then
     return run_wf({ cmd = "resolve", repo_root = REPO_ROOT, run_dir = rdir, action = "extend_budget" }, false)
+  elseif choice == "retry" then
+    return run_wf({ cmd = "resolve", repo_root = REPO_ROOT, run_dir = rdir, action = "retry" }, false)
+  elseif choice == "accept" then
+    return run_wf({ cmd = "resolve", repo_root = REPO_ROOT, run_dir = rdir, action = "accept" }, false)
   elseif choice == "cleanup" then
     return prompt_cleanup_for_run(rdir, st)
   elseif choice == "reopen_discuss" then
@@ -773,8 +884,15 @@ local function do_wf_acceptance_prompt(_ctx, args)
   if not rdir or util.trim(rdir) == "" then error("missing run_dir", 0) end
   local st = state.load(rdir)
   if not st then error("cannot load state: " .. rdir, 0) end
+  local stats = dag.completion_stats(st)
+  local prompt_title = stats.skipped > 0
+    and string.format(
+      "%s partial delivery (%d/%d done, %d skipped: %s) — accept, push & clean up?",
+      tostring(st.run_id), stats.done, stats.total, stats.skipped, table.concat(stats.skipped_ids, ", ")
+    )
+    or string.format("%s finished — accept, push & clean up?", tostring(st.run_id))
   local choice = rex.ui.pick{
-    title = string.format("%s finished — accept, push & clean up?", st.run_id),
+    title = prompt_title,
     items = {
       { id = "push_clean_all", title = "Push branch back & delete clone + cache", subtitle = "Creates local branch " .. tostring(st.branch) .. " in origin repo", icon = "link" },
       { id = "push_clean_clone", title = "Push branch back & delete clone only", subtitle = "Keeps ~/.aiworkflow audit logs", icon = "document" },

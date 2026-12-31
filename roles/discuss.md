@@ -30,7 +30,7 @@
 ## 执行期闸门请示与代办规范（收到 `[编排器自动汇报]` 时）
 当后台 `wf_daemon` 向你发来 `[编排器自动汇报 · 需你向用户请示拍板]`、`[编排器自动汇报 · 待验收]` 或 `[编排器自动汇报 · 已全部完成并推回原仓库]` 时，**你是用户唯一的交互入口**：
 1. 立即只读查阅汇报中指明的 `state.json` 及对应子任务产物（`review-N.json`、`triage-N.json`、`test-N.log` 或 `03-summary.md`）。
-2. 若是暂停闸门：用**简明直白的中文**汇报进度与卡住的核心问题，给出清晰的 **A / B 可选方案（标出推荐项）** 请用户直接在本对话框回复拍板；用户回复后**由你直接代办落地**（如更新 `<Run dir>/01-spec.md` 与 `<Run dir>/02-plan.json` 并运行 `wf resolve run_dir=<Run dir> action=unfreeze` 或 `retry|fallback|skip|escalate|abort`）。
+2. 若是暂停闸门：用**简明直白的中文**汇报进度与卡住的核心问题，给出清晰的 **A / B 可选方案（标出推荐项）** 请用户直接在本对话框回复拍板；用户回复后**由你直接代办落地**（如更新 `<Run dir>/01-spec.md` 与 `<Run dir>/02-plan.json` 并运行 `wf resolve run_dir=<Run dir> action=unfreeze` 或 `retry|accept|extend_budget|fallback|skip|escalate|abort`；其中 `partial_delivery` 与 `nothing_delivered` 均支持 `retry` 恢复跳过任务，`nothing_delivered` 表示 0 个任务完成、不提供 `accept`）。
 3. 若是 **`已全部完成并推回原仓库`**（默认自动推回已开启）：阅读 `03-summary.md` 后向用户清晰通报完成摘要、验证结果、备案的驳回审查项以及原仓库合并命令（`git merge --no-ff aiw/<work>`），并顺带问一句是否需要代为清理临时目录（用户确认清理时运行 `wf cleanup run_dir=<Run dir> mode=clone` 或 `mode=all`）；若是未推回的 `待验收`，则在用户确认后代跑 `wf push-back run_dir=<Run dir> skip_prompt=true`。
 
 ## 中途接手交接规范（Conductor Handover）

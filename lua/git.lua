@@ -45,6 +45,159 @@ function M.head_sha(dir, ref)
   return util.trim(r.stdout)
 end
 
+function M.ref_sha(dir, full_ref)
+  if type(full_ref) ~= "string" or full_ref == "" then
+    return nil, "empty ref"
+  end
+  local r = git(dir, { "--no-optional-locks", "rev-parse", "--verify", "--quiet", full_ref .. "^{commit}" })
+  if not r or not r.ok then
+    return nil, util.trim((r and (r.stderr ~= "" and r.stderr or r.stdout)) or ("ref not found: " .. full_ref))
+  end
+  local sha = util.trim(r.stdout)
+  if sha == "" then
+    return nil, "empty sha for ref: " .. full_ref
+  end
+  return sha
+end
+
+function M.check_checked_out_branch(repo_dir, expected_branch)
+  if type(expected_branch) ~= "string" or expected_branch == "" then
+    return nil, "缺少预期的需求分支名"
+  end
+  local full_ref = "refs/heads/" .. expected_branch
+  local branch_sha, berr = M.ref_sha(repo_dir, full_ref)
+  if not branch_sha then
+    return nil, string.format("无法解析需求分支 %s: %s", full_ref, tostring(berr))
+  end
+  local sr = git(repo_dir, { "--no-optional-locks", "symbolic-ref", "--quiet", "HEAD" })
+  if not sr or not sr.ok then
+    return nil, string.format("clone 当前处于 detached HEAD 或无法读取当前检出分支，期望 %s", full_ref)
+  end
+  local cur_ref = util.trim(sr.stdout)
+  if cur_ref ~= full_ref then
+    return nil, string.format("clone 当前检出分支为 %s，与需求分支 %s 不一致", cur_ref, full_ref)
+  end
+  local head_sha, herr = M.ref_sha(repo_dir, "HEAD")
+  if not head_sha then
+    return nil, "无法解析 clone HEAD: " .. tostring(herr)
+  end
+  if head_sha ~= branch_sha then
+    return nil, string.format("clone HEAD (%s) 与需求分支 %s (%s) 不一致", head_sha:sub(1, 12), full_ref, branch_sha:sub(1, 12))
+  end
+  return {
+    branch = expected_branch,
+    branch_sha = branch_sha,
+    head_sha = head_sha,
+  }
+end
+
+function M.worktree_branch_matches(wt_dir, expected_branch)
+  if type(wt_dir) ~= "string" or wt_dir == "" or type(expected_branch) ~= "string" or expected_branch == "" then
+    return false, "missing worktree_dir or expected_branch"
+  end
+  if not util.file_exists(util.join_path(wt_dir, ".git")) then
+    return false, "worktree .git missing"
+  end
+  local full_ref = "refs/heads/" .. expected_branch
+  local sr = git(wt_dir, { "--no-optional-locks", "symbolic-ref", "--quiet", "HEAD" })
+  if not sr or not sr.ok then
+    return false, "worktree is detached or unreadable HEAD"
+  end
+  local cur_ref = util.trim(sr.stdout)
+  if cur_ref ~= full_ref then
+    return false, string.format("worktree checked out %s (expected %s)", cur_ref, full_ref)
+  end
+  return true
+end
+
+function M.list_dirty_paths(repo_dir)
+  local r = git(repo_dir, { "--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall" })
+  if not r or not r.ok then
+    return nil, "git status failed: " .. util.trim((r and (r.stderr ~= "" and r.stderr or r.stdout)) or "")
+  end
+  local out = r.stdout or ""
+  local files = {}
+  local seen = {}
+  local function add(p)
+    if type(p) == "string" and p ~= "" and not seen[p] then
+      seen[p] = true
+      files[#files + 1] = p
+    end
+  end
+  local pos = 1
+  local len = #out
+  while pos <= len do
+    local nul = out:find("\0", pos, true)
+    if not nul then break end
+    local entry = out:sub(pos, nul - 1)
+    pos = nul + 1
+    if #entry >= 4 then
+      local x = entry:sub(1, 1)
+      local y = entry:sub(2, 2)
+      local path = entry:sub(4)
+      add(path)
+      if x == "R" or x == "C" or y == "R" or y == "C" then
+        local nul2 = out:find("\0", pos, true)
+        if nul2 then
+          local orig_path = out:sub(pos, nul2 - 1)
+          pos = nul2 + 1
+          add(orig_path)
+        end
+      end
+    end
+  end
+  table.sort(files)
+  return files
+end
+
+function M.show_file_at_ref(repo_dir, ref, rel_path)
+  if type(ref) ~= "string" or ref == "" then
+    return nil, "missing ref"
+  end
+  -- Preserve raw bytes (including literal backslashes on POSIX) and do not expand '~'.
+  local norm = tostring(rel_path or "")
+  while norm:sub(1, 2) == "./" do norm = norm:sub(3) end
+  norm = norm:gsub("^/+", ""):gsub("/+", "/")
+  if norm == "" or norm:sub(-1) == "/" then
+    return nil, "missing relative path"
+  end
+  local lr = git(repo_dir, { "--no-optional-locks", "ls-tree", "-z", ref, "--", norm })
+  if not lr or not lr.ok then
+    return nil, util.trim((lr and (lr.stderr ~= "" and lr.stderr or lr.stdout)) or ("object not found: " .. ref .. ":" .. norm))
+  end
+  local matched_mode, matched_type, matched_sha = nil, nil, nil
+  local out = lr.stdout or ""
+  local pos = 1
+  local len = #out
+  while pos <= len do
+    local z = out:find("\0", pos, true)
+    local rec = z and out:sub(pos, z - 1) or out:sub(pos)
+    pos = z and (z + 1) or (len + 1)
+    if rec ~= "" then
+      local meta, entry_path = rec:match("^([^\t]+)\t(.*)$")
+      if entry_path == norm and meta then
+        matched_mode, matched_type, matched_sha = meta:match("^(%S+)%s+(%S+)%s+(%S+)$")
+        break
+      end
+    end
+  end
+  local spec = ref .. ":" .. norm
+  if not matched_mode then
+    return nil, "object not found: " .. spec
+  end
+  if matched_mode == "120000" then
+    return nil, string.format("object %s is a symlink (mode 120000); regular file required", spec)
+  end
+  if matched_type ~= "blob" or (matched_mode ~= "100644" and matched_mode ~= "100755") then
+    return nil, string.format("object %s is %s (mode %s; expected regular file blob)", spec, tostring(matched_type), tostring(matched_mode))
+  end
+  local cr = git(repo_dir, { "--no-optional-locks", "cat-file", "-p", matched_sha })
+  if not cr or not cr.ok then
+    return nil, util.trim((cr and (cr.stderr ~= "" and cr.stderr or cr.stdout)) or ("failed to read: " .. spec))
+  end
+  return cr.stdout or ""
+end
+
 function M.detect_base_branch(dir, configured)
   if configured and configured ~= "" then return configured end
   for _, cand in ipairs({ "main", "master", "develop" }) do
@@ -642,22 +795,155 @@ function M.advance_demand_branch(clone_dir, demand_branch, expected_demand_sha, 
   return { merged_sha = M.head_sha(clone_dir, demand_branch) }
 end
 
-function M.push_back_to_origin(clone_dir, demand_branch)
-  local r = git(clone_dir, { "push", "origin", demand_branch .. ":" .. demand_branch })
+local function is_full_hex_sha(s)
+  return type(s) == "string" and (#s == 40 or #s == 64) and s:match("^[0-9a-f]+$") ~= nil
+end
+
+local function is_branch_checked_out_in_repo(repo_dir, demand_branch)
+  local full_ref = "refs/heads/" .. demand_branch
+  local wl = git(repo_dir, { "--no-optional-locks", "worktree", "list", "--porcelain" })
+  if wl and wl.ok then
+    for _, line in ipairs(util.split_lines(wl.stdout or "")) do
+      local br = line:match("^branch%s+(.+)$")
+      if br and util.trim(br) == full_ref then
+        return true, "branch " .. full_ref .. " is currently checked out in origin_repo worktree"
+      end
+    end
+  end
+  local br_bare = git(repo_dir, { "--no-optional-locks", "rev-parse", "--is-bare-repository" })
+  local is_bare = br_bare and br_bare.ok and util.trim(br_bare.stdout) == "true"
+  if not is_bare then
+    local sr = git(repo_dir, { "--no-optional-locks", "symbolic-ref", "--quiet", "HEAD" })
+    if sr and sr.ok and util.trim(sr.stdout) == full_ref then
+      return true, "branch " .. full_ref .. " is currently checked out as origin_repo HEAD"
+    end
+  end
+  return false
+end
+
+function M.push_back_to_origin(clone_dir, demand_branch, target_sha, origin_repo)
+  if type(demand_branch) ~= "string" or util.trim(demand_branch) == "" then
+    return nil, "push back to origin failed: missing demand_branch"
+  end
+  local src = (type(target_sha) == "string" and util.trim(target_sha) ~= "")
+    and util.trim(target_sha)
+    or demand_branch
+  local refspec = src .. ":refs/heads/" .. demand_branch
+
+  if type(origin_repo) == "string" and util.trim(origin_repo) ~= "" then
+    local raw_origin = util.trim(origin_repo)
+    if raw_origin:sub(1, 1) == "-" or raw_origin:match("^[%a][%w%+%-%.]*://") then
+      return nil, "push back to origin failed: origin_repo must be a verified local directory path: " .. raw_origin
+    end
+    local canon_origin = (util.realpath and util.realpath(raw_origin)) or util.normalize_path(raw_origin)
+    local gd = git(canon_origin, { "--no-optional-locks", "rev-parse", "--git-dir" })
+    if not gd or not gd.ok then
+      return nil, "push back to origin failed: origin_repo is not a valid local git repository: " .. tostring(canon_origin)
+    end
+    local expected_sha, serr = M.ref_sha(clone_dir, src)
+    if not expected_sha then
+      return nil, "push back to origin failed: cannot resolve source commit " .. tostring(src) .. ": " .. tostring(serr)
+    end
+    if is_full_hex_sha(src) and expected_sha ~= src then
+      return nil, string.format("push back to origin failed: target_sha %s resolved to %s", src, tostring(expected_sha))
+    end
+    local checked_out, co_err = is_branch_checked_out_in_repo(canon_origin, demand_branch)
+    if checked_out then
+      return nil, "push back to origin refused: " .. tostring(co_err)
+    end
+
+    local r = git(clone_dir, { "push", "--", canon_origin, refspec })
+    if not r or not r.ok then
+      return nil, "push back to origin failed: " .. util.trim((r and (r.stderr ~= "" and r.stderr or r.stdout)) or "")
+    end
+
+    local landed_sha, lerr = M.ref_sha(canon_origin, "refs/heads/" .. demand_branch)
+    if not landed_sha or landed_sha ~= expected_sha then
+      return nil, string.format(
+        "push back to origin verification failed: origin_repo refs/heads/%s is %s (expected %s)",
+        demand_branch,
+        tostring(landed_sha or lerr),
+        tostring(expected_sha)
+      )
+    end
+    return true, nil, { origin_repo = canon_origin, pushed_sha = landed_sha }
+  end
+
+  local r = git(clone_dir, { "push", "origin", refspec })
   if not r or not r.ok then
     return nil, "push back to origin failed: " .. util.trim((r and r.stderr) or "")
   end
   return true
 end
 
+function M.changed_files_between(repo_dir, from_ref, to_ref)
+  local anc = git(repo_dir, { "--no-optional-locks", "merge-base", "--is-ancestor", from_ref, to_ref })
+  if not anc then
+    return nil, "git merge-base failed"
+  end
+  if not anc.ok then
+    if anc.code == 1 then
+      return { ok = true, ancestor = false, files = {} }
+    end
+    return nil, "git merge-base failed: " .. util.trim(anc.stderr or anc.stdout or "")
+  end
+  local dr = git(repo_dir, { "--no-optional-locks", "diff", "--name-only", "-z", "--no-renames", from_ref, to_ref })
+  if not dr or not dr.ok then
+    return nil, "git diff --name-only failed: " .. util.trim((dr and (dr.stderr or dr.stdout)) or "")
+  end
+  local lr = git(repo_dir, { "--no-optional-locks", "log", "-m", "--pretty=format:", "--name-only", "-z", "--no-renames", from_ref .. ".." .. to_ref })
+  if not lr or not lr.ok then
+    return nil, "git log --name-only failed: " .. util.trim((lr and (lr.stderr or lr.stdout)) or "")
+  end
+  local seen = {}
+  local files = {}
+  for _, list in ipairs({ parse_nul_list(dr.stdout), parse_nul_list(lr.stdout) }) do
+    for _, f in ipairs(list) do
+      if f ~= "" and not seen[f] then
+        seen[f] = true
+        files[#files + 1] = f
+      end
+    end
+  end
+  table.sort(files)
+  return { ok = true, ancestor = true, files = files }
+end
+
 function M.commit_files_in_clone(clone_dir, rel_paths, message)
-  local args = { "add" }
+  if type(rel_paths) ~= "table" or #rel_paths == 0 then
+    return M.head_sha(clone_dir), nil, { empty = true }
+  end
+  local args = { "add", "--" }
   for _, p in ipairs(rel_paths) do args[#args + 1] = p end
   local ar = git(clone_dir, args)
   if not ar or not ar.ok then return nil, "git add failed: " .. util.trim((ar and ar.stderr) or "") end
-  local cr = git(clone_dir, { "commit", "-m", message })
-  if not cr or not cr.ok then return nil, "git commit failed: " .. util.trim((cr and cr.stderr) or "") end
-  return M.head_sha(clone_dir)
+
+  local dc_args = { "diff", "--cached", "--quiet", "--" }
+  for _, p in ipairs(rel_paths) do dc_args[#dc_args + 1] = p end
+  local dc = git(clone_dir, dc_args)
+  if not dc then
+    return nil, "git diff --cached --quiet failed: command did not return"
+  end
+  local dc_code = dc.code
+  if dc_code == nil then
+    dc_code = dc.ok and 0 or -1
+  end
+  if dc_code == 0 then
+    -- Verified clean staged diff for rel_paths -> nothing to commit succeeds
+    return M.head_sha(clone_dir), nil, { empty = true }
+  elseif dc_code ~= 1 then
+    local dmsg = util.trim((dc.stderr ~= "" and dc.stderr or dc.stdout) or "")
+    return nil, string.format("git diff --cached --quiet failed (exit=%s): %s", tostring(dc_code), dmsg)
+  end
+
+  local cargs = { "commit", "-m", message, "--" }
+  for _, p in ipairs(rel_paths) do cargs[#cargs + 1] = p end
+  local cr = git(clone_dir, cargs)
+  if not cr or not cr.ok then
+    local msg = util.trim((cr and (cr.stderr ~= "" and cr.stderr or cr.stdout)) or "")
+    return nil, "git commit failed: " .. msg
+  end
+  return M.head_sha(clone_dir), nil, { empty = false }
 end
 
 return M

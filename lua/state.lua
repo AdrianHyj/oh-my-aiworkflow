@@ -77,6 +77,13 @@ function M.new_state(opts)
     active_runs = {},        -- run_key -> active pane/meta tracking
     events = {},             -- bounded audit trail (last 100 entries)
     warnings = {},
+    acceptance = nil,        -- { status, ok, configured, cmd, exit_code, timed_out, branch_sha, log_path, error, at }
+    delivery_acceptances = {}, -- user-accepted delivery gates (partial_delivery, acceptance_failed, summary_failed)
+    pending_push_sha = nil,  -- persisted target SHA right before git push to prevent duplicate push on crash/restart
+    pending_push_token = nil,-- unique owner token for an in-flight push reservation
+    pending_push_owner = nil,-- { pid, started_epoch, source } for verifying live vs crashed push owner
+    landed_push_sha = nil,   -- SHA verified as landed on origin_repo when concurrent control change prevented marking done
+    pushed_sha = nil,        -- verified SHA pushed to origin_repo
     summary_path = nil,
   }
 end
@@ -153,9 +160,58 @@ function M.merge_control_updates(disk_st, mem_st)
   end
   if disk_st.stage == "aborted" or disk_st.stage == "done" then
     mem_st.stage = disk_st.stage
-  elseif mem_st.stage == "summary" and disk_st.stage == "working" then
+  elseif (mem_st.stage == "summary" or mem_st.stage == "verify" or (mem_st.stage == "done" and disk_st.pushed_back ~= true)) and disk_st.stage == "working" then
     mem_st.stage = "working"
     mem_st.summary_path = disk_st.summary_path
+  end
+  if disk_st.pushed_back == true then
+    mem_st.pushed_back = true
+    mem_st.pushed_sha = disk_st.pushed_sha or mem_st.pushed_sha
+    mem_st.pending_push_sha = nil
+    mem_st.pending_push_token = nil
+    mem_st.pending_push_owner = nil
+    mem_st.landed_push_sha = nil
+  else
+    if disk_st.landed_push_sha ~= nil then
+      mem_st.landed_push_sha = disk_st.landed_push_sha
+    end
+    if disk_st.pending_push_sha ~= nil then
+      mem_st.pending_push_sha = disk_st.pending_push_sha
+      mem_st.pending_push_token = disk_st.pending_push_token
+      mem_st.pending_push_owner = util.deepcopy(disk_st.pending_push_owner)
+    elseif disk_st.pending_push_sha == nil and (
+      disk_st.stage == "aborted"
+      or disk_st.stage == "working"
+      or disk_st.freeze_dispatch == true
+      or disk_st.conductor_paused == true
+      or (mem_st.waiting_human and not disk_st.waiting_human)
+    ) then
+      mem_st.pending_push_sha = nil
+      mem_st.pending_push_token = nil
+      mem_st.pending_push_owner = nil
+    end
+  end
+
+  -- Sync delivery gate acceptances & retry clears from control-plane actions
+  mem_st.delivery_acceptances = util.deepcopy(disk_st.delivery_acceptances or {})
+  if disk_st.acceptance == nil and mem_st.waiting_human and not disk_st.waiting_human then
+    mem_st.acceptance = nil
+  elseif disk_st.acceptance ~= nil and mem_st.acceptance == nil then
+    mem_st.acceptance = util.deepcopy(disk_st.acceptance)
+  end
+  if disk_st.summary_path == nil and mem_st.waiting_human and not disk_st.waiting_human then
+    mem_st.summary_path = nil
+  end
+  if type(disk_st.warnings) == "table" and #disk_st.warnings > #(mem_st.warnings or {}) then
+    local seen_w = {}
+    mem_st.warnings = mem_st.warnings or {}
+    for _, w in ipairs(mem_st.warnings) do seen_w[w] = true end
+    for _, w in ipairs(disk_st.warnings) do
+      if not seen_w[w] then
+        seen_w[w] = true
+        mem_st.warnings[#mem_st.warnings + 1] = w
+      end
+    end
   end
 
   -- Preserve active runtime accumulation and sync control-plane budget extensions
@@ -278,6 +334,25 @@ function M.merge_control_updates(disk_st, mem_st)
         mt.budget_blocked_run = nil
         mt.needs_reverify = nil
         mt.pending_rework_context = nil
+      elseif mt.status == "skipped" and dt.status == "pending" then
+        mt.status = "pending"
+        mt.round = dt.round
+        mt.worktree_slot = dt.worktree_slot
+        mt.worktree_dir = dt.worktree_dir
+        mt.task_branch = dt.task_branch
+        mt.base_sha = dt.base_sha
+        mt.error_signatures = util.deepcopy(dt.error_signatures or {})
+        mt.waiting_human = false
+        mt.waiting_kind = nil
+        mt.waiting_reason = nil
+        mt.waiting_options = {}
+        mt.budget_blocked_run = nil
+        mt.needs_reverify = nil
+        mt.pending_rework_context = dt.pending_rework_context
+        mt.spec_change_notice = nil
+        mt.spec_change_round = nil
+        mt.spec_change_result_path = nil
+        mt.spec_change_test_log = nil
       elseif mt.waiting_human and not dt.waiting_human then
         cleared_any_task_waiting = true
         mt.status = dt.status
@@ -299,7 +374,7 @@ function M.merge_control_updates(disk_st, mem_st)
   end
 
   -- Reconcile top-level waiting flag
-  if disk_st.waiting_human and (disk_st.waiting_kind == "spec_change" or cleared_any_task_waiting) then
+  if disk_st.waiting_human and (disk_st.waiting_kind == "spec_change" or disk_st.waiting_kind == "conductor_quota" or cleared_any_task_waiting) then
     mem_st.waiting_human = true
     mem_st.waiting_kind = disk_st.waiting_kind
     mem_st.waiting_reason = disk_st.waiting_reason
@@ -349,15 +424,116 @@ local STATE_JSON_SHAPE = {
     "budget_blocked_run.extra_add_dirs",
     "active_runs.*.extra_add_dirs",
     "active_runs.*.blocked_intervals",
+    "delivery_acceptances.partial_delivery.done_ids",
+    "delivery_acceptances.partial_delivery.skipped_ids",
   },
 }
 
+local function safe_read_json_file(path)
+  local raw, rerr = util.read_file(path)
+  if raw == nil then
+    local err_s = tostring(rerr or "failed to read state.json")
+    local err_low = err_s:lower()
+    local kind = (err_low:find("no such file or directory", 1, true) or err_low:find("enoent", 1, true))
+      and "missing"
+      or "read_error"
+    return nil, kind, err_s
+  end
+  local ok_dec, decoded = pcall(rex.json.decode, raw)
+  if not ok_dec then
+    return nil, "parse_error", "invalid JSON in state.json: " .. tostring(decoded)
+  end
+  if type(decoded) ~= "table" then
+    return nil, "parse_error", "state.json did not decode to a JSON object"
+  end
+  return decoded, nil, nil
+end
+
+local function sync_table_in_place(dst, src)
+  if type(dst) ~= "table" or type(src) ~= "table" or dst == src then return end
+  for k in pairs(dst) do
+    if src[k] == nil then
+      dst[k] = nil
+    end
+  end
+  for k, v in pairs(src) do
+    dst[k] = v
+  end
+end
+
 function M.save(rdir, st, opts)
   opts = opts or {}
+  local is_conditional = (opts.require_lock == true)
+    or (opts.expected_control_seq ~= nil)
+    or (type(opts.before_write) == "function")
+    or (opts.require_existing == true)
+
   local locked = acquire_wlock(rdir)
+  if is_conditional and not locked then
+    return false, "failed to acquire state write lock"
+  end
+
+  local function finish(ok, err, extra)
+    if locked then release_wlock(rdir) end
+    return ok, err, extra
+  end
+
   local sp = M.state_path(rdir)
-  if util.file_exists(sp) then
-    local disk_st = util.read_json(sp)
+  local write_st = st
+
+  if is_conditional then
+    local disk_st, read_kind, read_err = safe_read_json_file(sp)
+    if not disk_st then
+      return finish(
+        false,
+        string.format("conditional state.save failed (%s): %s", tostring(read_kind), tostring(read_err)),
+        { conflict = true, read_error = read_kind }
+      )
+    end
+    if opts.is_control then
+      if opts.expected_control_seq ~= nil then
+        local dseq = tonumber(disk_st.control_seq) or 0
+        local exp_seq = tonumber(opts.expected_control_seq) or 0
+        if dseq ~= exp_seq then
+          return finish(false, string.format(
+            "state control_seq changed concurrently (%d -> %d); aborting to preserve concurrent update",
+            exp_seq, dseq
+          ), { conflict = true, disk_state = disk_st })
+        end
+      end
+      if type(opts.before_write) == "function" then
+        local ok_call, ok_bw, bw_err, bw_replacement = pcall(opts.before_write, st, disk_st, false)
+        if not ok_call then
+          return finish(false, "before_write error: " .. tostring(ok_bw), { conflict = true, disk_state = disk_st })
+        end
+        if ok_bw == false then
+          return finish(false, bw_err or "aborted by before_write check", { conflict = true, disk_state = disk_st })
+        end
+        if type(bw_replacement) == "table" then
+          write_st = bw_replacement
+        end
+      end
+      local base_seq = math.max(tonumber(write_st.control_seq) or 0, tonumber(disk_st.control_seq) or 0)
+      write_st.control_seq = base_seq + 1
+    else
+      local prev_seq = tonumber(st.control_seq) or 0
+      M.merge_control_updates(disk_st, st)
+      local merged = ((tonumber(st.control_seq) or 0) ~= prev_seq)
+      if type(opts.before_write) == "function" then
+        local ok_call, ok_bw, bw_err, bw_replacement = pcall(opts.before_write, st, disk_st, merged)
+        if not ok_call then
+          return finish(false, "before_write error: " .. tostring(ok_bw), { conflict = true, disk_state = disk_st })
+        end
+        if ok_bw == false then
+          return finish(false, bw_err or "aborted by before_write check", { conflict = true, disk_state = disk_st })
+        end
+        if type(bw_replacement) == "table" then
+          write_st = bw_replacement
+        end
+      end
+    end
+  elseif util.file_exists(sp) then
+    local disk_st = safe_read_json_file(sp)
     if type(disk_st) == "table" then
       if opts.is_control then
         local base_seq = math.max(tonumber(st.control_seq) or 0, tonumber(disk_st.control_seq) or 0)
@@ -372,14 +548,19 @@ function M.save(rdir, st, opts)
     st.control_seq = (tonumber(st.control_seq) or 0) + 1
   end
 
-  st.updated_at = util.now_iso()
-  local ok, err = util.write_json(sp, st, true, STATE_JSON_SHAPE)
-  if locked then release_wlock(rdir) end
-  return ok, err
+  write_st.updated_at = util.now_iso()
+  local ok_call, ok, err = pcall(util.write_json, sp, write_st, true, STATE_JSON_SHAPE)
+  if not ok_call then
+    return finish(false, "write_json error: " .. tostring(ok))
+  end
+  if ok and write_st ~= st then
+    sync_table_in_place(st, write_st)
+  end
+  return finish(ok, err)
 end
 
 function M.load(rdir)
-  local st, err = util.read_json(M.state_path(rdir))
+  local st, _kind, err = safe_read_json_file(M.state_path(rdir))
   if not st then return nil, err end
   st.tasks = st.tasks or {}
   st.task_order = st.task_order or {}
@@ -389,6 +570,9 @@ function M.load(rdir)
   st.changes = st.changes or {}
   st.events = st.events or {}
   st.warnings = st.warnings or {}
+  if type(st.delivery_acceptances) ~= "table" then
+    st.delivery_acceptances = {}
+  end
   st.busy_seconds = tonumber(st.busy_seconds) or 0
   if type(st.budget_bonus) ~= "table" then
     st.budget_bonus = { invocations = 0, seconds = 0 }

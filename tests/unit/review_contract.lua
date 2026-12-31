@@ -755,7 +755,7 @@ return function(H)
     assert_eq(p_cx_late.text, nil, "codex late error does not backfill raw log")
 
     -- Summary stage integration: exit_code=0 with error or start-only stream MUST retry on attempt 1,
-    -- stop at error gate on attempt 2, and NEVER write 03-summary.md!
+    -- stop at summary_failed gate on attempt 2, and NEVER write 03-summary.md!
     local bad_cases = {
       { name = "agy-err", tool = "agy", log = agy_err_log },
       { name = "agy-init", tool = "agy", log = agy_init_only_log },
@@ -819,7 +819,7 @@ return function(H)
       assert_eq(util.file_exists(sum_cache), false, bc.name .. " attempt 2 must not write cache 03-summary.md")
       assert_eq(ctx.st.summary_path, nil, bc.name .. " attempt 2 summary_path stays nil")
       assert_eq(ctx.st.waiting_human, true, bc.name .. " attempt 2 enters waiting gate")
-      assert_eq(ctx.st.waiting_kind, "error", bc.name .. " attempt 2 waiting_kind=error")
+      assert_eq(ctx.st.waiting_kind, "summary_failed", bc.name .. " attempt 2 waiting_kind=summary_failed")
       assert_true(ctx.st.stage ~= "done", bc.name .. " attempt 2 must not mark done")
     end
   end)
