@@ -4,20 +4,27 @@
 
 ---
 
-## 1. 当前环境与正式部署状态（截至 2026-12-30）
+## 1. 当前环境与正式部署状态（截至 2026-12-31）
 
 - **正式仓库路径（`main` 分支已部署激活）**：`/Users/adrian/Documents/oh-my-aiworkflow`
+- **仓库变更协作铁律（强制 PR 流程）**：
+  - 后续对 `/Users/adrian/Documents/oh-my-aiworkflow` 的任何改动，**一律从 `main` 新建独立功能分支、跑通全量自动化回归测试后推送分支并提交 GitHub PR 等用户审阅合并，严禁直接推送 `main`**。
 - **旧版 v1 归档与清理状态**：
   - 旧版历史已 100% 归档于 `archive/v1-main`（`02284fa`）、`archive/v1-task-parallel` 与 GitHub 远端标签 `v1-final`（`085d62b`，含替换前未提交的 `docs/decisions.md`）。
   - 旧版部署残留（`~/.claude/skills/aiw`、`~/.local/bin/aiw`、`~/.aiworkflow/board.json` 及已合并的 v1 旧测试缓存）与暂存目录均已彻底清理。
 - **本机已激活入口**：
   - `~/.config/rex/init.lua`：单行 `dofile("/Users/adrian/Documents/oh-my-aiworkflow/rex/init.lua") -- oh-my-aiworkflow`（**0 全局快捷键绑定**，**16 个 `wf_*` action**）
   - `~/.local/bin/wf` -> `/Users/adrian/Documents/oh-my-aiworkflow/bin/wf`（POSIX `readlink` 解软链；无参 `wf` 直接调 `rex do wf_menu cwd="$PWD"`）
-- **当前角色默认模型与红线配置（`config/models.toml`）**：
+- **当前角色默认模型与红线配置（`config/models.toml` & `roles/*.md`）**：
   - **指挥组（`discuss` / `plan` / `triage` / `summary`）**：默认 **`agy_carbon`**（`gemini-4-carbon-high`），第一备选 **`claude_opus`**（`claude-opus-5-6`, `xhigh`）。
   - **开工前方案与难度独立评审（`plan_review`）**：默认 **`claude_fable`**（`claude-fable-5-2`, `xhigh`），备选 **`claude_opus`**（`claude-opus-5-6`, `xhigh`），强制 `fresh_session = true` 全新零记忆只读会话 + `require_plan_review = true` 硬门禁。
   - **调研 / 写码 / 代码审查**：`research = claude_sonnet`；`code_complex = agy_neon`；`code_simple = codex_sol`（`xhigh`）；`review = codex_astra`（`high`，强制 `fresh_session = true`）。
   - **超额不降级红线**：`auto_fallback_on_quota = false`、`auto_fallback_conductor_quota = false`；任意角色超额绝不静默降级模型或思考强度，立即卡停通知指挥再向用户请示（指挥自身超额直接通知用户）。
+  - **Harness Engineering 角色工程护栏（借鉴 `@poteto` / `pstack`）**：
+    1. **Deslop 去脏代码三条红线**（`code.md` + `review.md`）：禁把被测核心逻辑 Mock 掉的自嗨假单测（测外部行为契约）、禁静默吞异常与针对测试硬编码的创可贴特判（修根因）、禁业务代码 PR 流水账废话注释与僵尸代码块；
+    2. **缺陷修复“先红后绿”复现门禁**（`plan.md` + `plan_review.md` + `code.md`）：Bug 修复子任务必须在 `test_points` 与实现中包含修复前失败（Red）、修复后通过（Green）的回归复现断言；
+    3. **物理行为实证（Prove It Works）**（`code.md` + `summary.md`）：`result-<N>.md` 与 `03-summary.md` 必须附关键行为真实运行输出摘要与上下游核心不变式未受损确认；
+    4. **Review-to-Lint 防回归棘轮建议**（`summary.md`）：发生返工（`round > 1`）或审查抓出共性隐患时，在 `03-summary.md` 提炼 ≤10 行可固化进业务仓测试/Lint/`accept_cmd` 的确定性检查建议。
 - **多端连接结构**：Mac mini (`adrian’s Mac mini m2pro`) 运行 Rex Server `1.0.1`（API rev 31）及本地 Rex.app `1.0.2`；MacBook Air (`adrians-mac-air-m4`, 186 列) 与配对 iPhone (`ios`, 42 列) 同时接入同一 Server，Air 端已开启 **Settings → General → Remote Control**。
 - **真实生产项目验证情况**：已在 `Project_My_Daily_News` 连续完成 `日报优化`、`早报优化`、`早报容量调优`、`午报问题` 四轮真实交付。
 
@@ -62,13 +69,13 @@
 
 ---
 
-## 3. 全套自动化回归测试（共 32 项，全部 0 失败）
+## 3. 全套自动化回归测试（共 33 项，全部 0 失败）
 
 ```sh
 # 1. Rex 配置静态检查（期望 bindings: 0, actions: 16, 0 error）
 rex config check
 
-# 2. 单元测试（15 项：TOML、报错签名、DAG/锁文件/冻结、CR、模型切换/严格不降级/零记忆 CLI 参数、熔断+方案难度评审重算、worktree 生命周期、wf-wrap、越界、中文 UTF-8、state 并发锁合并、看板宽屏+41列手机窄屏+动态高度比例+PR 评审专行渲染、三家 CLI stream-json 解析与实时动作格式化）
+# 2. 单元测试（16 项：TOML、报错签名、DAG/锁文件/冻结、CR、模型切换/严格不降级/零记忆 CLI 参数、熔断+方案难度评审重算、worktree 生命周期、wf-wrap、越界、中文 UTF-8、state 并发锁合并、看板宽屏+41列手机窄屏+动态高度比例+PR 评审专行渲染、三家 CLI stream-json 解析与实时动作格式化、角色契约 Deslop/先红后绿/物理实证/防回归棘轮检查）
 rex do /Users/adrian/Documents/oh-my-aiworkflow/tests/run_tests.lua
 
 # 3. 基础全链路 E2E（1 项：T1 || T2 -> review/triage/reject -> FF+rebase -> T3 -> summary -> push-back）

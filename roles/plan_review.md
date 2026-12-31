@@ -25,7 +25,8 @@
      - 若评级不合理，`complexity_ok` 填 `false` 并在 `recommended_complexity` 与 `findings` 中给出明确调整建议。
 
 4. **验收门禁与测试点严密性（`category = "verification"`）**：
-   - 每个子任务的 `test_points` 与 `accept_cmd` 是否真实可执行、非交互快速退出且足以覆盖正常路径与关键异常边界？
+   - 每个子任务的 `test_points` 与 `accept_cmd` 是否真实可执行、非交互快速退出且足以覆盖正常路径与关键异常边界（拒绝空命令或把被测主体全 Mock 掉的形式主义测试点）？
+   - **缺陷修复类任务“先红后绿”复现门禁**：凡属 Bug/缺陷修复的子任务，`test_points` 是否明确要求包含**复现原故障的回归断言（修复前稳定失败 Red、修复后通过 Green）**？若缺失，对应任务的 `accept_cmd_ok` 填 `false` 并在 `findings` 中提出补充要求。
 
 ## 输出规范
 - 严格输出符合 `schemas/plan_review.schema.json` 的 JSON，不要输出多余包裹文本。
