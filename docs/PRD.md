@@ -1,7 +1,7 @@
 # oh-my-aiworkflow v2 — PRD 与架构规范
 
-> **状态（截至 2026-12-30）**：
-> - 已正式归档 v1（`archive/v1-main`、`archive/v1-task-parallel` 与标签 `v1-final`）并部署激活于 `/Users/adrian/Documents/oh-my-aiworkflow` 主分支（16 个 `wf_*` action，0 全局快捷键绑定），通过全量自动化回归验证（**15 项单元测试 + 1 项基础全链路 E2E + 16 项闸门/移交/开工前零记忆方案评审/全角色超额卡停/零沉默/动态窗口与现场恢复 E2E = 共 32 项全部 0 失败**）。
+> **状态（截至 2026-12-31）**：
+> - 已正式归档 v1（`archive/v1-main`、`archive/v1-task-parallel` 与标签 `v1-final`）并部署激活于 `/Users/adrian/Documents/oh-my-aiworkflow` 主分支（16 个 `wf_*` action，0 全局快捷键绑定），通过全量自动化回归验证（**16 项单元测试 + 1 项基础全链路 E2E + 16 项闸门/移交/开工前零记忆方案评审/全角色超额卡停/零沉默/动态窗口与现场恢复 E2E = 共 33 项全部 0 失败**）；后续演进统一遵循新分支 + GitHub PR 审核合入规范。
 > - 已在真实生产项目 `Project_My_Daily_News` 连续跑通 `日报优化`、`早报优化`、`早报容量调优`、`午报问题` 四轮完整需求交付。
 
 ---
@@ -36,12 +36,12 @@
 | --- | --- | --- | --- |
 | **1. 需求** | `wf` → `New Requirement…`（或同窗 `wf new ... reuse_discuss=true`） | `state.json` + 初始 `01-spec.md` + 底部紧凑动态高度看板 | 2 步创建：选目录 → 填中英文需求名 `<work>`；自动创建 `<work> · <project>` workspace、`<work> : Discuss` 与按行数动态分配高度的底部看板 |
 | **2. 讨论** | 指挥交互 TUI（默认 `agy_carbon`，备选 `claude_opus`）+ 可选 `research` | 冻结版 `01-spec.md` | 原目录只读讨论，覆盖目标、范围/非目标、方案取舍、边界错误处理、可测试验收标准、锁文件风险与 `setup_cmd`/`test_cmd` |
-| **3. 分拆** | 指挥直接生成或 `wf plan` | `02-plan.json` | 强制遵守 `schemas/plan.schema.json`（所有子任务 `profile` 默认必须为 `null`，严禁跨需求延续临时覆盖或用脚本直改 `state.json`）；分拆前预扫 `tests/` 关联测试纳入 `owns`；硬校验无环 DAG |
-| **3.5 方案与难度评审** | 全新零记忆 `plan_review`（默认 `claude_fable` `xhigh`，备选 `claude_opus` `xhigh`） | `02-plan-review.json` + `02-plan-review.md` | 通过 `wf review-plan` 启动**零记忆独立会话**，看板同步展开 `PR` 专行实时展示评审动作与跳秒；逐任务核验 `complexity` 评级（决定派给哪个写码模型）与拆解边界，存在 `blocker`/`major` 或难度错配时强制标 `revise`；审完进入 `plan_approval` 等用户最终拍板（未评审直接调 `wf start` 会被硬拦截；超额不降级，直接卡停通知指挥汇报用户） |
+| **3. 分拆** | 指挥直接生成或 `wf plan` | `02-plan.json` | 强制遵守 `schemas/plan.schema.json`（所有子任务 `profile` 默认必须为 `null`，严禁跨需求延续临时覆盖或用脚本直改 `state.json`）；分拆前预扫 `tests/` 关联测试纳入 `owns`；缺陷修复任务必须在 `test_points` 包含“先红后绿”复现用例；硬校验无环 DAG |
+| **3.5 方案与难度评审** | 全新零记忆 `plan_review`（默认 `claude_fable` `xhigh`，备选 `claude_opus` `xhigh`） | `02-plan-review.json` + `02-plan-review.md` | 通过 `wf review-plan` 启动**零记忆独立会话**，看板同步展开 `PR` 专行实时展示评审动作与跳秒；逐任务核验 `complexity` 评级（决定派给哪个写码模型）、拆解边界与缺陷修复任务的“先红后绿”复现门禁，存在 `blocker`/`major`、难度错配或复现门禁缺失时强制标 `revise`；审完进入 `plan_approval` 等用户最终拍板（未评审直接调 `wf start` 会被硬拦截；超额不降级，直接卡停通知指挥汇报用户） |
 | **4. 分发** | 用户同意开工后 `wf start` → `wf_daemon` (`dag.ready_tasks`) | `~/aiw/<project>/<work>.worktrees/1..N/` + `tasks/<T*>/task.md` | 重新同步最新 `02-plan.json`，本地 clone 并归档 `01-spec.md` / `02-plan.json` / `02-plan-review.md`；并发上限 `max_parallel_tasks = 3`；同时满足依赖已完成、`owns` 互不重叠、无在跑锁文件任务才派发 |
-| **5. 工作** | `code_simple`（默认 `codex_sol` `xhigh`） / `code_complex`（默认 `agy_neon`） | 工作区代码与测试改动 + `result-<N>.md` | 严禁工人执行 `git commit`/`push`；开发标签页实时流式展示读写与测试动作，跑完即自动关闭；返工/暂停恢复/超额卡停原地保留脏 worktree 与未提交改动 |
-| **6. 检验** | ① 编排器确定性测试 → ② 零记忆 `review` → ③ 指挥 `triage` | `diff-<N>.patch`、`test-<N>.log`、`review-<N>.json`、`triage-<N>.json` | ① 脚本亲自跑 `accept_cmd`、扫冲突标记与 `scope_drift`；② 全新零记忆只读会话审查（含 untracked 新文件）；③ 有 finding 时逐条裁决 `fix` / `reject` / `needs_spec_change`，脚本按条目代码重算结论；偶发非额度抖动自愈重试 1 次，额度耗尽立即卡停上报 |
-| **7. 汇总与交付** | 指挥 `summary` + 自动推回本地原仓库 | `03-summary.md` + 原仓库本地新分支 `aiw/<work>` | 需求分支未动直接 FF；动过则在 worktree 内先 `rebase` 并重跑合并测试，**全绿才推进需求分支**；汇总完成后归档 `03-summary.md`、默认自动推回本地原仓库 `aiw/<work>` 分支、标 `done` 并向 `Discuss` 指挥与跨端系统通知（OSC 777）通报 |
+| **5. 工作** | `code_simple`（默认 `codex_sol` `xhigh`） / `code_complex`（默认 `agy_neon`） | 工作区代码与测试改动 + `result-<N>.md` | 严禁工人执行 `git commit`/`push`；强制执行 Deslop 三条红线（禁 Mock 掉被测主体的假单测、禁静默吞异常与硬编码特判、禁流水账废话注释与僵尸代码）、缺陷修复“先红后绿”复现验证及 `result-<N>.md` 物理行为实证（Prove It Works）；开发标签页实时流式展示读写与测试动作，跑完即自动关闭；返工/暂停恢复/超额卡停原地保留脏 worktree 与未提交改动 |
+| **6. 检验** | ① 编排器确定性测试 → ② 零记忆 `review` → ③ 指挥 `triage` | `diff-<N>.patch`、`test-<N>.log`、`review-<N>.json`、`triage-<N>.json` | ① 脚本亲自跑 `accept_cmd`、扫冲突标记与 `scope_drift`；② 全新零记忆只读会话审查（含 untracked 新文件、外部行为契约覆盖度与 Deslop 三条红线核验）；③ 有 finding 时逐条裁决 `fix` / `reject` / `needs_spec_change`，脚本按条目代码重算结论；偶发非额度抖动自愈重试 1 次，额度耗尽立即卡停上报 |
+| **7. 汇总与交付** | 指挥 `summary` + 自动推回本地原仓库 | `03-summary.md` + 原仓库本地新分支 `aiw/<work>` | 需求分支未动直接 FF；动过则在 worktree 内先 `rebase` 并重跑合并测试，**全绿才推进需求分支**；汇总报告除任务矩阵外强制提炼物理行为实证、核心不变式影响确认及（返工或抓出共性隐患时的）Review-to-Lint ≤10 行防回归棘轮检查建议；归档 `03-summary.md`、默认自动推回本地原仓库 `aiw/<work>` 分支、标 `done` 并向 `Discuss` 指挥与跨端系统通知（OSC 777）通报 |
 
 ---
 

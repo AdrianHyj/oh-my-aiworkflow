@@ -645,6 +645,37 @@ test("stream_view formats live actions and agent.parse_output decodes stream-jso
   assert_eq(stream_view.latest_action_from_log(log_f, "/repo"), "执行: pytest tests/test_cli.py", "board reads latest live action from stream-json log")
 end)
 
+-- 16. Role prompt contracts enforce Deslop iron rules, Red-Then-Green bug reproduction, Prove It Works evidence & Review-to-Lint ratchet
+test("role prompt contracts enforce Deslop rules, red-then-green reproduction, behavioral evidence, and review-to-lint ratchet", function()
+  local p_plan = agent.compose_prompt(cfg, "plan", "decompose spec")
+  local p_pr = agent.compose_prompt(cfg, "plan_review", "audit plan")
+  local p_code_s = agent.compose_prompt(cfg, "code_simple", "implement T1")
+  local p_code_c = agent.compose_prompt(cfg, "code_complex", "implement T2")
+  local p_rev = agent.compose_prompt(cfg, "review", "review T1")
+  local p_sum = agent.compose_prompt(cfg, "summary", "write summary")
+
+  -- 1. Deslop 3 iron rules in both code roles and independent review role
+  for _, kp in ipairs({ { "code_simple", p_code_s }, { "code_complex", p_code_c }, { "review", p_rev } }) do
+    local rname, txt = kp[1], kp[2]
+    assert_true(txt:find("Deslop Iron Rules", 1, true) ~= nil, rname .. " includes Deslop Iron Rules")
+    assert_true(txt:find("禁假测试", 1, true) ~= nil, rname .. " forbids mocked-out self-tests")
+    assert_true(txt:find("禁吞异常与创可贴特判", 1, true) ~= nil, rname .. " forbids swallowed exceptions & hardcoded test hacks")
+    assert_true(txt:find("禁叙事废话注释与僵尸代码", 1, true) ~= nil, rname .. " forbids narrative changelog comments & dead code")
+  end
+
+  -- 2. Red-Then-Green defect reproduction gate across plan, plan_review, and code
+  assert_true(p_plan:find("先红后绿", 1, true) ~= nil, "plan requires red-then-green test_points for bug fixes")
+  assert_true(p_pr:find("先红后绿", 1, true) ~= nil and p_pr:find("accept_cmd_ok", 1, true) ~= nil, "plan_review enforces red-then-green test_points gate")
+  assert_true(p_code_s:find("Red-Then-Green", 1, true) ~= nil, "code enforces Red-Then-Green reproduction assertion")
+
+  -- 3. Physical behavioral evidence (Prove It Works) in code and summary
+  assert_true(p_code_s:find("Prove It Works", 1, true) ~= nil, "code requires Prove It Works behavioral output in result-N.md")
+  assert_true(p_sum:find("Prove It Works", 1, true) ~= nil, "summary aggregates Prove It Works behavioral evidence")
+
+  -- 4. Review-to-Lint regression ratchet suggestions in summary
+  assert_true(p_sum:find("Review-to-Lint Ratchet", 1, true) ~= nil, "summary includes Review-to-Lint regression ratchet suggestions")
+end)
+
 -- Clean up temp dir
 rex.exec({ "rm", "-rf", tmp_root })
 
