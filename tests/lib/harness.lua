@@ -139,8 +139,9 @@ json='{"verdict":"pass","summary":"fake ok","test_coverage_ok":true,"findings":[
 if [ "$tool" = "codex" ]; then
   echo '{"type":"thread.started","thread_id":"fake-codex-1"}'
   echo '{"type":"item.completed","item":{"type":"agent_message","text":"DONE"}}'
+  echo '{"type":"turn.completed"}'
 elif [ "$tool" = "claude" ]; then
-  echo '{"session_id":"fake-claude-1","result":"DONE"}'
+  echo '{"type":"result","subtype":"success","is_error":false,"session_id":"fake-claude-1","result":"DONE"}'
 else
   echo '{"event":"result","result":{"conversation_id":"fake-agy-1","status":"SUCCESS","response":"DONE"}}'
 fi

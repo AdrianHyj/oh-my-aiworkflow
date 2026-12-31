@@ -46,8 +46,9 @@ case "$mode" in
         if [ "$tool_name" = "codex" ]; then
           echo '{"type":"thread.started","thread_id":"e2e-codex-1"}'
           echo '{"type":"item.completed","item":{"type":"agent_message","text":"DONE"}}'
+          echo '{"type":"turn.completed"}'
         elif [ "$tool_name" = "claude" ]; then
-          echo '{"session_id":"e2e-claude-1","result":"DONE"}'
+          echo '{"type":"result","subtype":"success","is_error":false,"session_id":"e2e-claude-1","result":"DONE"}'
         else
           echo '{"event":"result","result":{"conversation_id":"e2e-agy-1","status":"SUCCESS","response":"DONE"}}'
         fi
@@ -63,6 +64,7 @@ case "$mode" in
         if [ "$tool_name" = "codex" ]; then
           echo '{"type":"thread.started","thread_id":"e2e-rev-1"}'
           printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$(printf '%s' "$json" | sed 's/"/\\"/g')"
+          echo '{"type":"turn.completed"}'
         else
           printf '%s\n' "$json"
         fi
@@ -90,8 +92,9 @@ case "$mode" in
     if [ "$tool_name" = "codex" ]; then
       echo '{"type":"thread.started","thread_id":"fake-codex-thread-1"}'
       echo '{"type":"item.completed","item":{"type":"agent_message","text":"DONE"}}'
+      echo '{"type":"turn.completed"}'
     elif [ "$tool_name" = "claude" ]; then
-      echo '{"session_id":"fake-claude-sid-1","result":"DONE"}'
+      echo '{"type":"result","subtype":"success","is_error":false,"session_id":"fake-claude-sid-1","result":"DONE"}'
     else
       echo '{"event":"result","result":{"conversation_id":"fake-agy-conv-1","status":"SUCCESS","response":"DONE"}}'
     fi
@@ -111,6 +114,7 @@ case "$mode" in
     if [ "$tool_name" = "codex" ]; then
       echo '{"type":"thread.started","thread_id":"fake-review-1"}'
       printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$(printf '%s' "$json" | sed 's/"/\\"/g')"
+      echo '{"type":"turn.completed"}'
     else
       printf '%s\n' "$json"
     fi

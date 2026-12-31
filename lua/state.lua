@@ -203,6 +203,35 @@ function M.merge_control_updates(disk_st, mem_st)
   return mem_st
 end
 
+local STATE_JSON_SHAPE = {
+  arrays = {
+    "pending_conductor_reports",
+    "waiting_options",
+    "changes",
+    "changes.*.impact.completed_affected",
+    "changes.*.impact.active_affected",
+    "changes.*.impact.pending_affected",
+    "changes.*.impact.downstream",
+    "changes.*.completed_affected",
+    "changes.*.active_affected",
+    "changes.*.pending_affected",
+    "changes.*.downstream",
+    "task_order",
+    "events",
+    "warnings",
+    "tasks.*.depends_on",
+    "tasks.*.owns",
+    "tasks.*.test_points",
+    "tasks.*.waiting_options",
+    "tasks.*.error_signatures",
+    "tasks.*.lockfiles_changed",
+    "tasks.*.rejected_findings",
+    "tasks.*.run_history",
+    "tasks.*.scope_drift",
+    "active_runs.*.extra_add_dirs",
+  },
+}
+
 function M.save(rdir, st, opts)
   opts = opts or {}
   local locked = acquire_wlock(rdir)
@@ -224,7 +253,7 @@ function M.save(rdir, st, opts)
   end
 
   st.updated_at = util.now_iso()
-  local ok, err = util.write_json(sp, st, true)
+  local ok, err = util.write_json(sp, st, true, STATE_JSON_SHAPE)
   if locked then release_wlock(rdir) end
   return ok, err
 end

@@ -686,13 +686,11 @@ local function handle_review_done(ctx, run_rec, parsed_out)
   local tdir = state.task_dir(rdir, task_id)
   local round = run_rec.round or task.round or 1
 
-  local review_data, rerr
-  if type(parsed_out.structured) == "table" and parsed_out.structured.verdict then
-    review_data = parsed_out.structured
-    review_data.findings = review_data.findings or {}
-  else
-    review_data, rerr = verify.parse_review(parsed_out.text or "")
+  local review_input = parsed_out.structured
+  if review_input == nil then
+    review_input = parsed_out.text or ""
   end
+  local review_data, rerr = verify.parse_review(review_input)
   if not review_data then
     if (tonumber(run_rec.attempt) or 1) < 2 and run_rec.prompt then
       state.record_event(st, "transient_retry", string.format("%s review returned invalid JSON (%s); auto-retrying attempt 2/2", tostring(task_id), tostring(rerr)))
@@ -709,19 +707,20 @@ local function handle_review_done(ctx, run_rec, parsed_out)
       })
       return
     end
+    if task then task.status = "waiting" end
     state.set_waiting(st, "error", task_id .. " review returned invalid JSON: " .. tostring(rerr), { "retry", "skip", "abort" }, task_id)
     state.save(rdir, st)
     return
   end
 
   local review_path = util.join_path(tdir, string.format("review-%d.json", round))
-  util.write_json(review_path, review_data, true)
+  util.write_json(review_path, review_data, true, verify.REVIEW_JSON_SHAPE)
   handoff.append_live_feed(rdir, "review_done", string.format("%s round %d review verdict=%s findings=%d (%s)", task_id, round, tostring(review_data.verdict), #(review_data.findings or {}), review_path))
 
   local diff_path = util.join_path(tdir, string.format("diff-%d.patch", round))
   local test_log = util.join_path(tdir, string.format("test-%d.log", round))
 
-  if review_data.verdict == "pass" and #(review_data.findings or {}) == 0 then
+  if review_data.verdict == "pass" and review_data.test_coverage_ok == true and #(review_data.findings or {}) == 0 then
     if st.conductor_paused then
       st.pending_conductor_reports = st.pending_conductor_reports or {}
       st.pending_conductor_reports[#st.pending_conductor_reports + 1] = {
@@ -793,13 +792,21 @@ local function handle_triage_done(ctx, run_rec, parsed_out)
   local tdir = state.task_dir(rdir, task_id)
   local round = run_rec.round or task.round or 1
 
-  local review_data = util.read_json(util.join_path(tdir, string.format("review-%d.json", round)))
-  local triage_data, terr
-  if type(parsed_out.structured) == "table" and parsed_out.structured.decision then
-    triage_data = verify.parse_triage(rex.json.encode(parsed_out.structured), review_data)
-  else
-    triage_data, terr = verify.parse_triage(parsed_out.text or "", review_data)
+  local review_path = util.join_path(tdir, string.format("review-%d.json", round))
+  local review_data, rev_read_err = util.read_json(review_path)
+  if type(review_data) ~= "table" then
+    local terr = "failed to read review file " .. review_path .. ": " .. tostring(rev_read_err or "invalid JSON")
+    if task then task.status = "waiting" end
+    state.set_waiting(st, "error", task_id .. " triage cannot proceed: " .. terr, { "retry", "skip", "abort" }, task_id)
+    state.save(rdir, st)
+    return
   end
+
+  local triage_input = parsed_out.structured
+  if triage_input == nil then
+    triage_input = parsed_out.text or ""
+  end
+  local triage_data, terr = verify.parse_triage(triage_input, review_data)
   if not triage_data then
     if (tonumber(run_rec.attempt) or 1) < 2 and run_rec.prompt then
       state.record_event(st, "transient_retry", string.format("%s triage returned invalid JSON (%s); auto-retrying attempt 2/2", tostring(task_id), tostring(terr)))
@@ -816,13 +823,14 @@ local function handle_triage_done(ctx, run_rec, parsed_out)
       })
       return
     end
+    if task then task.status = "waiting" end
     state.set_waiting(st, "error", task_id .. " triage returned invalid JSON: " .. tostring(terr), { "retry", "skip", "abort" }, task_id)
     state.save(rdir, st)
     return
   end
 
   local triage_path = util.join_path(tdir, string.format("triage-%d.json", round))
-  util.write_json(triage_path, triage_data, true)
+  util.write_json(triage_path, triage_data, true, verify.TRIAGE_JSON_SHAPE)
   handoff.append_live_feed(rdir, "triage_done", string.format("%s round %d triage decision=%s (%s)", task_id, round, tostring(triage_data.decision), triage_path))
 
   -- Persist rejected findings so summary includes them for human inspection
@@ -976,9 +984,10 @@ local function handle_run_finished(ctx, run_key, meta)
   local exit_code = tonumber(meta and meta.exit_code) or -1
   local timed_out = meta and meta.timed_out == true
   local interrupted = meta and meta.interrupted == true
+  local parse_failed = (parsed and parsed.ok == false)
   local is_quota, qpat, retry_after = agent.check_quota_text(cfg, run_rec.tool, raw_log)
 
-  if exit_code ~= 0 or timed_out or interrupted then
+  if exit_code ~= 0 or timed_out or interrupted or parse_failed then
     if is_quota then
       st.exhausted_profiles[run_rec.profile_name] = {
         at = util.now_iso(),
@@ -1070,10 +1079,20 @@ local function handle_run_finished(ctx, run_key, meta)
       return
     end
 
-    local kind = timed_out and "timeout" or (interrupted and "interrupted" or "crash")
-    local msg = string.format("%s %s (exit=%d, log=%s)", run_rec.role, kind, exit_code, tostring(run_rec.log_path))
+    local kind = timed_out and "timeout"
+      or (interrupted and "interrupted"
+      or (exit_code ~= 0 and "crash" or "invalid_terminal"))
+    local msg = string.format(
+      "%s %s (exit=%d%s, log=%s)",
+      run_rec.role,
+      kind,
+      exit_code,
+      parse_failed and (", err=" .. tostring(parsed.error or "missing terminal result")) or "",
+      tostring(run_rec.log_path)
+    )
     if run_rec.task_id and run_rec.phase == "code" then
-      handle_task_failure(ctx, run_rec.task_id, kind, msg, util.error_signature(util.tail_text(raw_log, 2000)))
+      local err_sig_src = parse_failed and tostring(parsed.error or util.tail_text(raw_log, 2000)) or util.tail_text(raw_log, 2000)
+      handle_task_failure(ctx, run_rec.task_id, kind, msg, util.error_signature(err_sig_src))
     elseif not interrupted and (tonumber(run_rec.attempt) or 1) < 2 and run_rec.prompt then
       -- Automatic 1-time self-healing retry on transient review/triage/summary failure!
       state.record_event(st, "transient_retry", string.format("%s failed (%s, exit=%d); auto-retrying attempt 2/2", tostring(run_rec.role), kind, exit_code))
@@ -1440,5 +1459,9 @@ end
 
 M.handle_code_done = handle_code_done
 M.finish_and_merge_task = finish_and_merge_task
+M.handle_review_done = handle_review_done
+M.handle_triage_done = handle_triage_done
+M.handle_summary_done = handle_summary_done
+M.handle_run_finished = handle_run_finished
 
 return M

@@ -190,10 +190,12 @@ test("agent supports dynamic role switching, fallback, quota detection, and veri
   assert_true(util.contains(x_argv, "workspace-write"), "codex write sandbox")
 
   -- Output session ID parsing
-  local parsed_x = agent.parse_output("codex", '{"type":"thread.started","thread_id":"thr-123"}\n{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}')
+  local parsed_x = agent.parse_output("codex", '{"type":"thread.started","thread_id":"thr-123"}\n{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}\n{"type":"turn.completed"}')
+  assert_eq(parsed_x.ok, true, "codex completed ok")
   assert_eq(parsed_x.session_id, "thr-123", "codex thread_id parsed")
   assert_eq(parsed_x.text, "OK", "codex agent_message parsed")
   local parsed_a = agent.parse_output("agy", '{"conversation_id":"conv-99","response":"DONE"}')
+  assert_eq(parsed_a.ok, true, "agy single-object ok")
   assert_eq(parsed_a.session_id, "conv-99", "agy conversation_id parsed")
   assert_eq(parsed_a.text, "DONE", "agy response parsed")
 
@@ -215,7 +217,16 @@ test("verify thrashing breaker and triage decision guard", function()
   assert_eq(t2, true, "second identical sig trips breaker")
   assert_eq(rep, 2, "repeat count")
 
-  local td = verify.parse_triage('{"decision":"pass","summary":"bad summary","items":[{"finding_id":"F1","action":"fix","reason":"real bug"}]}', {})
+  local review_for_triage = {
+    verdict = "changes_requested",
+    summary = "found real bug",
+    test_coverage_ok = true,
+    findings = {
+      { id = "F1", severity = "major", location = "src/a.lua:10", issue = "real bug", suggestion = "fix it" },
+    },
+  }
+  local td, terr = verify.parse_triage('{"decision":"pass","summary":"bad summary","spec_change_reason":null,"items":[{"finding_id":"F1","action":"fix","reason":"real bug"}]}', review_for_triage)
+  assert_true(td ~= nil, "triage valid: " .. tostring(terr))
   assert_eq(td.decision, "rework", "authoritative decision recomputed from items")
 end)
 
@@ -478,10 +489,11 @@ test("stream_view formats live actions and agent.parse_output decodes stream-jso
 
   local claude_ndjson = table.concat({
     '{"type":"system","subtype":"init","session_id":"cl-stream-2","cwd":"/repo"}',
-    '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput","input":{"verdict":"pass"}}]}}',
-    '{"duration_api_ms":1200,"session_id":"cl-stream-2"}',
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput","input":{"verdict":"pass","summary":"ok","test_coverage_ok":true,"findings":[]}}]}}',
+    '{"type":"result","subtype":"success","is_error":false,"duration_api_ms":1200,"session_id":"cl-stream-2","result":""}',
   }, "\n")
   local pc = agent.parse_output("claude", claude_ndjson)
+  assert_eq(pc.ok, true, "claude stream-json ok")
   assert_eq(pc.session_id, "cl-stream-2", "claude stream-json session_id")
   assert_true(type(pc.structured) == "table" and pc.structured.verdict == "pass", "claude StructuredOutput extracted")
 

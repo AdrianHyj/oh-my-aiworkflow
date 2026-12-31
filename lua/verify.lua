@@ -99,45 +99,276 @@ function M.record_failure_and_check_thrash(task, sig, cfg)
   return repeats >= limit, repeats
 end
 
--- Parse structured review output (prefers JSON file/stdout, validates required fields)
-function M.parse_review(raw)
-  local data, err = util.extract_json(raw)
-  if type(data) ~= "table" then
-    return nil, "invalid review JSON: " .. tostring(err)
+local VALID_SEVERITIES = {
+  blocker = true,
+  major = true,
+  minor = true,
+  nit = true,
+}
+
+local VALID_TRIAGE_ACTIONS = {
+  fix = true,
+  reject = true,
+  needs_spec_change = true,
+}
+
+M.REVIEW_JSON_SHAPE = {
+  arrays = { "findings" },
+}
+
+M.TRIAGE_JSON_SHAPE = {
+  arrays = { "items" },
+  nullable = { "spec_change_reason" },
+}
+
+local function is_json_array(t)
+  if type(t) ~= "table" then return false end
+  local count = 0
+  for k in pairs(t) do
+    if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+      return false
+    end
+    count = count + 1
   end
+  for i = 1, count do
+    if t[i] == nil then return false end
+  end
+  return true
+end
+
+local function is_nonempty_string(v)
+  return type(v) == "string" and util.trim(v) ~= ""
+end
+
+local function finding_mentions_test_coverage(f)
+  if type(f) ~= "table" then return false end
+  if f.severity ~= "blocker" and f.severity ~= "major" then
+    return false
+  end
+  local hay = (tostring(f.issue or "") .. " " .. tostring(f.suggestion or "")):lower()
+  return hay:find("test", 1, true) ~= nil
+    or hay:find("coverage", 1, true) ~= nil
+    or hay:find("assert", 1, true) ~= nil
+    or hay:find("测试", 1, true) ~= nil
+    or hay:find("覆盖", 1, true) ~= nil
+    or hay:find("用例", 1, true) ~= nil
+    or hay:find("断言", 1, true) ~= nil
+end
+
+local function next_synthetic_coverage_id(seen_ids)
+  local base = "F-TEST-COVERAGE"
+  if not seen_ids[base] then return base end
+  local idx = 2
+  while seen_ids[base .. "-" .. tostring(idx)] do
+    idx = idx + 1
+  end
+  return base .. "-" .. tostring(idx)
+end
+
+-- Parse structured review output (accepts either a raw JSON string or an already-decoded table;
+-- both paths go through the exact same strict validation).
+function M.parse_review(raw)
+  local data, err
+  if type(raw) == "table" then
+    data = util.deepcopy(raw)
+  elseif type(raw) == "string" then
+    data, err = util.extract_json(raw)
+  else
+    return nil, "invalid review JSON: expected string or table"
+  end
+  if type(data) ~= "table" then
+    return nil, "invalid review JSON: " .. tostring(err or "decoded value is not an object")
+  end
+
   if data.verdict ~= "pass" and data.verdict ~= "changes_requested" then
     return nil, "review verdict must be pass or changes_requested"
   end
-  if type(data.findings) ~= "table" then
-    data.findings = {}
+  if not is_nonempty_string(data.summary) then
+    return nil, "review summary must be a non-empty string"
   end
+  if type(data.test_coverage_ok) ~= "boolean" then
+    return nil, "review test_coverage_ok must be a boolean"
+  end
+  if not is_json_array(data.findings) then
+    return nil, "review findings must be an array"
+  end
+
+  local seen_ids = {}
+  local has_blocking = false
+  local has_coverage_finding = false
+  for i, f in ipairs(data.findings) do
+    if type(f) ~= "table" then
+      return nil, string.format("review findings[%d] must be an object", i)
+    end
+    if not is_nonempty_string(f.id) then
+      return nil, string.format("review findings[%d].id must be a non-empty string", i)
+    end
+    local norm_id = util.trim(f.id)
+    if seen_ids[norm_id] then
+      return nil, string.format("review findings contains duplicate id: %s", norm_id)
+    end
+    seen_ids[norm_id] = true
+
+    if type(f.severity) ~= "string" or not VALID_SEVERITIES[f.severity] then
+      return nil, string.format("review findings[%d].severity must be blocker, major, minor, or nit (got %s)", i, tostring(f.severity))
+    end
+    if not is_nonempty_string(f.location) then
+      return nil, string.format("review findings[%d].location must be a non-empty string", i)
+    end
+    if not is_nonempty_string(f.issue) then
+      return nil, string.format("review findings[%d].issue must be a non-empty string", i)
+    end
+    if not is_nonempty_string(f.suggestion) then
+      return nil, string.format("review findings[%d].suggestion must be a non-empty string", i)
+    end
+
+    if f.severity == "blocker" or f.severity == "major" then
+      has_blocking = true
+    end
+    if finding_mentions_test_coverage(f) then
+      has_coverage_finding = true
+    end
+  end
+
+  -- Guard: test_coverage_ok=false with no corresponding finding must synthesize a major finding
+  -- so the task always enters triage and can never merge directly.
+  if data.test_coverage_ok == false and not has_coverage_finding then
+    local synth_id = next_synthetic_coverage_id(seen_ids)
+    seen_ids[synth_id] = true
+    data.findings[#data.findings + 1] = {
+      id = synth_id,
+      severity = "major",
+      location = "tests",
+      issue = "Reviewer marked test_coverage_ok=false without providing a test coverage finding",
+      suggestion = "Verify all test_points are covered by real tests and add missing test coverage",
+    }
+    has_blocking = true
+  end
+
+  -- Guard: verdict=pass with any blocker/major finding or test_coverage_ok=false
+  -- must still be treated as changes_requested.
+  if data.verdict == "pass" and (has_blocking or data.test_coverage_ok == false) then
+    data.verdict = "changes_requested"
+  end
+
+  if data.verdict == "changes_requested" and #data.findings == 0 then
+    return nil, "review verdict is changes_requested but findings is empty"
+  end
+
   return data
 end
 
--- Parse structured triage output and verify every finding is accounted for
+-- Parse structured triage output (accepts string or table) and verify every finding is accounted for.
 function M.parse_triage(raw, review_data)
-  local data, err = util.extract_json(raw)
-  if type(data) ~= "table" then
-    return nil, "invalid triage JSON: " .. tostring(err)
+  if type(review_data) ~= "table" or not is_json_array(review_data.findings) then
+    return nil, "missing or invalid review_data for triage validation"
   end
+
+  local expected_ids = {}
+  local expected_order = {}
+  for i, f in ipairs(review_data.findings) do
+    if type(f) ~= "table" or not is_nonempty_string(f.id) then
+      return nil, string.format("review_data findings[%d] missing valid id", i)
+    end
+    local fid = util.trim(f.id)
+    if expected_ids[fid] then
+      return nil, "review_data contains duplicate finding id: " .. fid
+    end
+    expected_ids[fid] = true
+    expected_order[#expected_order + 1] = fid
+  end
+  if #expected_order == 0 then
+    return nil, "review_data has no findings to triage"
+  end
+
+  local data, err
+  if type(raw) == "table" then
+    data = util.deepcopy(raw)
+  elseif type(raw) == "string" then
+    data, err = util.extract_json(raw)
+  else
+    return nil, "invalid triage JSON: expected string or table"
+  end
+  if type(data) ~= "table" then
+    return nil, "invalid triage JSON: " .. tostring(err or "decoded value is not an object")
+  end
+
   if data.decision ~= "pass" and data.decision ~= "rework" and data.decision ~= "needs_spec_change" then
     return nil, "triage decision must be pass, rework, or needs_spec_change"
   end
-  data.items = data.items or {}
-
-  -- Recompute authoritative decision from item actions (never trust inconsistent summary)
-  local has_spec, has_fix = false, false
-  for _, item in ipairs(data.items) do
-    if item.action == "needs_spec_change" then has_spec = true end
-    if item.action == "fix" then has_fix = true end
+  if not is_nonempty_string(data.summary) then
+    return nil, "triage summary must be a non-empty string"
   end
+  if data.spec_change_reason ~= nil and type(data.spec_change_reason) ~= "string" then
+    return nil, "triage spec_change_reason must be string or null"
+  end
+  if not is_json_array(data.items) then
+    return nil, "triage items must be an array"
+  end
+  if #data.items == 0 then
+    return nil, "triage items must not be empty"
+  end
+
+  local seen_ids = {}
+  local has_spec, has_fix = false, false
+  local spec_reasons = {}
+
+  for i, item in ipairs(data.items) do
+    if type(item) ~= "table" then
+      return nil, string.format("triage items[%d] must be an object", i)
+    end
+    if not is_nonempty_string(item.finding_id) then
+      return nil, string.format("triage items[%d].finding_id must be a non-empty string", i)
+    end
+    local fid = util.trim(item.finding_id)
+    if not expected_ids[fid] then
+      return nil, string.format("triage items[%d] references unknown finding_id: %s", i, fid)
+    end
+    if seen_ids[fid] then
+      return nil, string.format("triage items contains duplicate finding_id: %s", fid)
+    end
+    seen_ids[fid] = true
+
+    if type(item.action) ~= "string" or not VALID_TRIAGE_ACTIONS[item.action] then
+      return nil, string.format("triage items[%d].action must be fix, reject, or needs_spec_change (got %s)", i, tostring(item.action))
+    end
+    if not is_nonempty_string(item.reason) then
+      return nil, string.format("triage items[%d].reason must be a non-empty string", i)
+    end
+
+    if item.action == "needs_spec_change" then
+      has_spec = true
+      spec_reasons[#spec_reasons + 1] = util.trim(item.reason)
+    elseif item.action == "fix" then
+      has_fix = true
+    end
+  end
+
+  local missing = {}
+  for _, fid in ipairs(expected_order) do
+    if not seen_ids[fid] then
+      missing[#missing + 1] = fid
+    end
+  end
+  if #missing > 0 then
+    return nil, "triage missing finding_id(s): " .. table.concat(missing, ", ")
+  end
+
+  -- Recompute authoritative decision strictly from item actions:
+  -- needs_spec_change > rework (any fix) > pass (all reject).
   if has_spec then
     data.decision = "needs_spec_change"
+    if not is_nonempty_string(data.spec_change_reason) then
+      data.spec_change_reason = table.concat(spec_reasons, "; ")
+    end
   elseif has_fix then
     data.decision = "rework"
-  elseif review_data and review_data.findings and #review_data.findings == 0 then
+    data.spec_change_reason = nil
+  else
     data.decision = "pass"
+    data.spec_change_reason = nil
   end
+
   return data
 end
 

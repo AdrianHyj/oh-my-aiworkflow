@@ -154,6 +154,9 @@ local function generate_plan_headless(rdir, st, out_plan_path)
   end
 
   local parsed = agent.parse_output(prof.tool, (r.stdout or "") .. "\n" .. (r.stderr or ""), tmp_out, nil)
+  if parsed.ok == false then
+    error("headless plan generation did not reach a valid terminal result: " .. tostring(parsed.error), 0)
+  end
   local plan_obj = parsed.structured or util.extract_json(parsed.text or "")
   if type(plan_obj) ~= "table" or type(plan_obj.tasks) ~= "table" then
     error("headless plan did not return valid plan JSON", 0)
@@ -163,7 +166,18 @@ local function generate_plan_headless(rdir, st, out_plan_path)
     error("generated plan failed validation:\n- " .. table.concat(verrs, "\n- "), 0)
   end
   local target_path = out_plan_path or util.join_path(rdir, "02-plan.json")
-  must(util.write_json(target_path, plan_obj, true))
+  must(util.write_json(target_path, plan_obj, true, {
+    arrays = {
+      "tasks",
+      "tasks.*.depends_on",
+      "tasks.*.owns",
+      "tasks.*.test_points",
+    },
+    nullable = {
+      "tasks.*.complexity_reason",
+      "tasks.*.profile",
+    },
+  }))
   return target_path, plan_obj
 end
 

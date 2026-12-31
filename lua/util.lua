@@ -322,8 +322,128 @@ function M.read_json(path)
   return rex.json.decode(raw)
 end
 
-function M.write_json(path, val, indent)
-  local encoded, err = rex.json.encode(val, { indent = indent ~= false })
+local function collect_json_strings(v, out)
+  local tv = type(v)
+  if tv == "string" then
+    out[#out + 1] = v
+  elseif tv == "table" then
+    for k, item in pairs(v) do
+      if type(k) == "string" then out[#out + 1] = k end
+      collect_json_strings(item, out)
+    end
+  end
+end
+
+local function has_substr_in_list(list, needle)
+  for _, s in ipairs(list) do
+    if s:find(needle, 1, true) then return true end
+  end
+  return false
+end
+
+local function make_unique_sentinel(prefix, existing_strings)
+  ensure_seed()
+  for _ = 1, 100 do
+    local tok = string.format("%s_%d_%d__", prefix, math_random(100000, 999999), math_random(100000, 999999))
+    if not has_substr_in_list(existing_strings, tok) then
+      return tok
+    end
+  end
+  return prefix .. "_FALLBACK_9918273645__"
+end
+
+local function split_dot_path(path)
+  local segs = {}
+  for seg in tostring(path):gmatch("[^%.]+") do
+    segs[#segs + 1] = seg
+  end
+  return segs
+end
+
+local function visit_shape_path(node, segs, idx, on_leaf)
+  if type(node) ~= "table" or idx > #segs then return end
+  local seg = segs[idx]
+  if idx == #segs then
+    if seg == "*" then
+      for k in pairs(node) do
+        on_leaf(node, k)
+      end
+    else
+      on_leaf(node, seg)
+    end
+    return
+  end
+  if seg == "*" then
+    for _, child in pairs(node) do
+      if type(child) == "table" then
+        visit_shape_path(child, segs, idx + 1, on_leaf)
+      end
+    end
+  else
+    local child = node[seg]
+    if type(child) == "table" then
+      visit_shape_path(child, segs, idx + 1, on_leaf)
+    end
+  end
+end
+
+-- Encode JSON while preserving empty array (`[]`) and explicit `null` shapes in Lua 5.1.
+-- `shape` is optional: { arrays = { "findings", "tasks.*.depends_on" }, nullable = { "spec_change_reason" } }.
+function M.encode_json(val, indent, shape)
+  if type(val) ~= "table" or type(shape) ~= "table" then
+    return rex.json.encode(val, { indent = indent ~= false })
+  end
+
+  local copy = M.deepcopy(val)
+  local existing_strings = {}
+  collect_json_strings(copy, existing_strings)
+
+  local arr_tok = nil
+  local null_tok = nil
+
+  if type(shape.arrays) == "table" and #shape.arrays > 0 then
+    arr_tok = make_unique_sentinel("__WF_JSON_EMPTY_ARR", existing_strings)
+    existing_strings[#existing_strings + 1] = arr_tok
+    for _, path in ipairs(shape.arrays) do
+      local segs = split_dot_path(path)
+      if #segs > 0 then
+        visit_shape_path(copy, segs, 1, function(tbl, key)
+          local v = tbl[key]
+          if type(v) == "table" and next(v) == nil then
+            tbl[key] = arr_tok
+          end
+        end)
+      end
+    end
+  end
+
+  if type(shape.nullable) == "table" and #shape.nullable > 0 then
+    null_tok = make_unique_sentinel("__WF_JSON_NULL", existing_strings)
+    for _, path in ipairs(shape.nullable) do
+      local segs = split_dot_path(path)
+      if #segs > 0 then
+        visit_shape_path(copy, segs, 1, function(tbl, key)
+          if tbl[key] == nil then
+            tbl[key] = null_tok
+          end
+        end)
+      end
+    end
+  end
+
+  local encoded, err = rex.json.encode(copy, { indent = indent ~= false })
+  if not encoded then return nil, err end
+  if arr_tok then
+    encoded = (encoded:gsub('"' .. arr_tok .. '"', "[]"))
+  end
+  if null_tok then
+    encoded = (encoded:gsub('"' .. null_tok .. '"', "null"))
+  end
+  return encoded
+end
+
+function M.write_json(path, val, indent, shape)
+  local encoded, err = M.encode_json(val, indent, shape)
   if not encoded then return nil, err end
   return M.atomic_write(path, encoded .. "\n")
 end
