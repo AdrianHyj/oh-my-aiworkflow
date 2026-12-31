@@ -357,6 +357,9 @@ local function dispatch_code(ctx, task_id, extra_context, override_role, dispatc
     task.base_sha = wt.base_sha
   end
   task.status = "working"
+  task.reviewed_tree = nil
+  task.tree_mismatch_count = 0
+  task.tree_mismatch_round = round
 
   local brief_path, result_path = write_task_brief(rdir, st, task, round, extra_context)
   local role = override_role or ((task.complexity == "complex") and "code_complex" or "code_simple")
@@ -408,9 +411,100 @@ local function handle_task_failure(ctx, task_id, kind, reason, sig)
   dispatch_code(ctx, task_id, reason, task.code_role)
 end
 
+local handle_code_done
+
+local function apply_diff_scope_metadata(st, task, task_id, diff_info)
+  if not task.base_sha or task.base_sha == "" then
+    task.base_sha = diff_info.base_sha
+  end
+  task.reviewed_tree = diff_info.tree
+  if diff_info.drift and not diff_info.drift.ok then
+    local msg = string.format("%s modified files outside owns: %s", task_id, table.concat(diff_info.drift.outside, ", "))
+    task.scope_drift = diff_info.drift.outside
+    st.warnings[#st.warnings + 1] = msg
+    state.record_event(st, "scope_drift", msg, { task_id = task_id, files = diff_info.drift.outside })
+  else
+    task.scope_drift = nil
+  end
+  if diff_info.drift and #(diff_info.drift.lockfiles or {}) > 0 then
+    task.lockfiles_changed = diff_info.drift.lockfiles
+    task.touches_lockfile = true
+  else
+    task.lockfiles_changed = {}
+  end
+end
+
 local function finish_and_merge_task(ctx, task_id)
   local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
   local task = st.tasks[task_id]
+  local tdir = state.task_dir(rdir, task_id)
+  local cur_round = math.max(1, tonumber(task.round) or 1)
+
+  -- Compatibility with legacy state.json lacking reviewed_tree: collect once before proceeding.
+  if not task.reviewed_tree or task.reviewed_tree == "" then
+    local diff_path = util.join_path(tdir, string.format("diff-%d.patch", cur_round))
+    local legacy_diff, lderr = verify.collect_diff_and_scope(task.worktree_dir, diff_path, task, cfg)
+    if not legacy_diff then
+      handle_task_failure(ctx, task_id, "diff_error", tostring(lderr), "diff_error")
+      return
+    end
+    if legacy_diff.has_conflict_markers then
+      handle_task_failure(ctx, task_id, "conflict_markers", "Unresolved conflict markers: " .. table.concat(legacy_diff.conflict_marker_hits, ", "), "conflict_markers")
+      return
+    end
+    apply_diff_scope_metadata(st, task, task_id, legacy_diff)
+    state.save(rdir, st)
+  end
+
+  -- Verify candidate tree right before committing matches the reviewed tree
+  local base_ref = (type(task.base_sha) == "string" and task.base_sha ~= "") and task.base_sha or "HEAD"
+  local cur_cand, tree_err = git.candidate_tree(task.worktree_dir, base_ref, nil, { tree_only = true })
+  if not cur_cand then
+    handle_task_failure(ctx, task_id, "diff_error", tostring(tree_err), "diff_error")
+    return
+  end
+
+  if cur_cand.tree ~= task.reviewed_tree then
+    if (tonumber(task.tree_mismatch_round) or 0) ~= cur_round then
+      task.tree_mismatch_round = cur_round
+      task.tree_mismatch_count = 0
+    end
+    task.tree_mismatch_count = (tonumber(task.tree_mismatch_count) or 0) + 1
+    if task.tree_mismatch_count <= 1 then
+      local wmsg = string.format(
+        "%s candidate tree changed after review (%s != %s); re-running verify & review (1/1)",
+        task_id, tostring(cur_cand.tree):sub(1, 12), tostring(task.reviewed_tree):sub(1, 12)
+      )
+      st.warnings[#st.warnings + 1] = wmsg
+      state.record_event(st, "tree_mismatch", wmsg, {
+        task_id = task_id,
+        round = cur_round,
+        reviewed_tree = task.reviewed_tree,
+        actual_tree = cur_cand.tree,
+      })
+      state.save(rdir, st)
+      handle_code_done(ctx, {
+        task_id = task_id,
+        round = cur_round,
+        role = task.code_role or ((task.complexity == "complex") and "code_complex" or "code_simple"),
+      })
+      return
+    else
+      task.status = "waiting"
+      local wmsg = string.format(
+        "%s candidate tree diverged from reviewed tree twice in round %d (reviewed=%s, actual=%s); refusing to commit",
+        task_id, cur_round, tostring(task.reviewed_tree):sub(1, 12), tostring(cur_cand.tree):sub(1, 12)
+      )
+      state.set_waiting(st, "tree_mismatch", wmsg, { "retry", "skip", "abort" }, task_id)
+      state.save(rdir, st)
+      return
+    end
+  end
+
+  if not task.base_sha or task.base_sha == "" then
+    task.base_sha = cur_cand.base_sha
+  end
+  task.tree_mismatch_count = 0
   task.status = "merging"
   state.save(rdir, st)
 
@@ -438,6 +532,7 @@ local function finish_and_merge_task(ctx, task_id)
     task.status = "conflict"
     -- Worktree is now positioned on prep.demand_sha with conflict markers merged in
     task.base_sha = prep.demand_sha
+    task.reviewed_tree = nil
     local msg = string.format(
       "Merge conflict in %s (backup ref: %s). Resolve all conflict markers cleanly in worktree and rerun tests.\nFiles: %s",
       task_id, tostring(prep.backup_ref), table.concat(prep.conflicts or {}, ", ")
@@ -459,6 +554,7 @@ local function finish_and_merge_task(ctx, task_id)
     local tr = verify.run_shell_check(task.worktree_dir, merge_cmd, mlog, 600)
     if not tr.ok then
       task.needs_merge_test = true
+      task.reviewed_tree = nil
       handle_task_failure(ctx, task_id, "merge_test_failed", "Merged test failed on rebased demand branch. See: " .. mlog, tr.signature)
       return
     end
@@ -479,7 +575,7 @@ local function finish_and_merge_task(ctx, task_id)
   state.save(rdir, st)
 end
 
-local function handle_code_done(ctx, run_rec)
+handle_code_done = function(ctx, run_rec)
   local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
   local task_id = run_rec.task_id
   local task = st.tasks[task_id]
@@ -490,26 +586,16 @@ local function handle_code_done(ctx, run_rec)
   state.save(rdir, st)
 
   local diff_path = util.join_path(tdir, string.format("diff-%d.patch", round))
-  local diff_info, derr = verify.collect_diff_and_scope(task.worktree_dir, diff_path, task, cfg)
-  if not diff_info then
-    handle_task_failure(ctx, task_id, "diff_error", tostring(derr), "diff_error")
+  -- Pre-accept collection: fast-fail on unresolved conflict markers before running accept_cmd
+  local pre_diff, pre_err = verify.collect_diff_and_scope(task.worktree_dir, diff_path, task, cfg)
+  if not pre_diff then
+    handle_task_failure(ctx, task_id, "diff_error", tostring(pre_err), "diff_error")
     return
   end
 
-  if diff_info.has_conflict_markers then
-    handle_task_failure(ctx, task_id, "conflict_markers", "Unresolved conflict markers: " .. table.concat(diff_info.conflict_marker_hits, ", "), "conflict_markers")
+  if pre_diff.has_conflict_markers then
+    handle_task_failure(ctx, task_id, "conflict_markers", "Unresolved conflict markers: " .. table.concat(pre_diff.conflict_marker_hits, ", "), "conflict_markers")
     return
-  end
-
-  if not diff_info.drift.ok then
-    local msg = string.format("%s modified files outside owns: %s", task_id, table.concat(diff_info.drift.outside, ", "))
-    task.scope_drift = diff_info.drift.outside
-    st.warnings[#st.warnings + 1] = msg
-    state.record_event(st, "scope_drift", msg, { task_id = task_id, files = diff_info.drift.outside })
-  end
-  if #(diff_info.drift.lockfiles or {}) > 0 then
-    task.lockfiles_changed = diff_info.drift.lockfiles
-    task.touches_lockfile = true
   end
 
   -- Layer 1: Deterministic accept_cmd check (never trust worker self-report!)
@@ -529,6 +615,21 @@ local function handle_code_done(ctx, run_rec)
   -- Refresh control-plane state after synchronous accept_cmd check
   local fresh_after_test = state.load(rdir)
   if fresh_after_test then state.merge_control_updates(fresh_after_test, st) end
+
+  -- Post-accept authoritative snapshot: includes any unignored files produced by accept_cmd
+  local diff_info, derr = verify.collect_diff_and_scope(task.worktree_dir, diff_path, task, cfg)
+  if not diff_info then
+    handle_task_failure(ctx, task_id, "diff_error", tostring(derr), "diff_error")
+    return
+  end
+
+  if diff_info.has_conflict_markers then
+    handle_task_failure(ctx, task_id, "conflict_markers", "Unresolved conflict markers: " .. table.concat(diff_info.conflict_marker_hits, ", "), "conflict_markers")
+    return
+  end
+
+  apply_diff_scope_metadata(st, task, task_id, diff_info)
+  state.save(rdir, st)
 
   local review_prompt = string.format(
     "Review task %s (%s) round %d.\nSpec: `%s`\nTask brief: `%s`\nDiff patch: `%s`\nTest output: `%s`\nTest points: %s\nScope drift outside owns: %s\nOutput strict JSON matching review schema.",
@@ -1336,5 +1437,8 @@ function M.run_daemon(cfg, rdir)
   rex.every(interval, tick)
   rex.log("info", "wf_daemon watching " .. st.run_id .. " (stage=" .. st.stage .. ")")
 end
+
+M.handle_code_done = handle_code_done
+M.finish_and_merge_task = finish_and_merge_task
 
 return M

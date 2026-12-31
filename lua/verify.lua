@@ -47,16 +47,31 @@ function M.run_shell_check(cwd, cmd_str, log_path, timeout_sec)
   }
 end
 
-function M.collect_diff_and_scope(wt_dir, diff_path, task, cfg)
-  local diff_body, derr = git.generate_diff(wt_dir, diff_path, "HEAD")
-  if not diff_body then return nil, derr end
-  local changed = git.changed_files(wt_dir)
-  local lock_pats = (cfg.settings and cfg.settings.lockfile_patterns) or {}
-  local drift = git.check_scope_drift(changed, task.owns, lock_pats)
-  local has_markers, marker_hits = git.has_conflict_markers(wt_dir, changed)
+function M.collect_diff_and_scope(wt_dir, diff_path, task, cfg, opts)
+  opts = opts or {}
+  local base_ref = (task and type(task.base_sha) == "string" and task.base_sha ~= "") and task.base_sha or "HEAD"
+  local cand, cerr = git.candidate_tree(wt_dir, base_ref, opts.index_path)
+  if not cand then return nil, cerr end
+
+  local max_bytes = opts.max_diff_bytes or (cfg and cfg.settings and cfg.settings.max_diff_bytes) or git.MAX_DIFF_BYTES
+  local diff_body, truncated = git.format_candidate_patch(cand, wt_dir, max_bytes)
+  if diff_path and diff_path ~= "" then
+    local wok, werr = util.atomic_write(diff_path, diff_body)
+    if not wok then return nil, werr end
+  end
+
+  local changed = cand.changed_files or {}
+  local lock_pats = (cfg and cfg.settings and cfg.settings.lockfile_patterns) or {}
+  local owns = (task and task.owns) or {}
+  local drift = git.check_scope_drift(changed, owns, lock_pats)
+  local has_markers, marker_hits = git.has_conflict_markers_in_diff(cand.diff)
   return {
     diff_path = diff_path,
     diff_bytes = #diff_body,
+    raw_diff_bytes = #(cand.diff or ""),
+    truncated = truncated,
+    base_sha = cand.base_sha,
+    tree = cand.tree,
     changed_files = changed,
     drift = drift,
     has_conflict_markers = has_markers,
