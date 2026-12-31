@@ -1,0 +1,59 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "task_assessments", "findings"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["approve", "revise"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "task_assessments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "current_complexity",
+          "recommended_complexity",
+          "complexity_ok",
+          "owns_ok",
+          "accept_cmd_ok",
+          "note"
+        ],
+        "properties": {
+          "task_id": { "type": "string" },
+          "current_complexity": { "type": "string", "enum": ["simple", "complex"] },
+          "recommended_complexity": { "type": "string", "enum": ["simple", "complex"] },
+          "complexity_ok": { "type": "boolean" },
+          "owns_ok": { "type": "boolean" },
+          "accept_cmd_ok": { "type": "boolean" },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "category", "task_id", "issue", "suggestion"],
+        "properties": {
+          "id": { "type": "string" },
+          "severity": { "type": "string", "enum": ["blocker", "major", "minor"] },
+          "category": {
+            "type": "string",
+            "enum": ["spec", "decomposition", "complexity", "verification"]
+          },
+          "task_id": { "type": ["string", "null"] },
+          "issue": { "type": "string" },
+          "suggestion": { "type": "string" }
+        }
+      }
+    }
+  }
+}

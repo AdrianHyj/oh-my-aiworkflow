@@ -246,6 +246,7 @@ end
 function M.list_runs(cfg, opts)
   opts = opts or {}
   local include_v1 = opts.include_v1 == true
+  local active_only = opts.active_only == true
   local cache_root = util.expand_home((cfg.settings and cfg.settings.cache_root) or "~/.aiworkflow")
   local runs = {}
   for _, proj in ipairs(util.list_dir(cache_root)) do
@@ -256,7 +257,10 @@ function M.list_runs(cfg, opts)
       if util.file_exists(sp) then
         local st = M.load(rdir)
         if st and (include_v1 or st.schema_version == M.SCHEMA_VERSION) then
-          runs[#runs + 1] = { rdir = rdir, state = st }
+          local is_done = (st.stage == "done" or st.stage == "aborted")
+          if not active_only or not is_done then
+            runs[#runs + 1] = { rdir = rdir, state = st }
+          end
         end
       end
     end
@@ -264,6 +268,38 @@ function M.list_runs(cfg, opts)
   table.sort(runs, function(a, b)
     return (a.state.updated_at or "") > (b.state.updated_at or "")
   end)
+  if active_only and #runs > 1 then
+    -- Hide any unstarted pure-discussion stub (`stage == "discuss"`, `cloned ~= true`, 0 tasks)
+    -- when a newer run has already taken over the exact same `(session_id, discuss_block_id)`.
+    local latest_by_pane = {}
+    for _, entry in ipairs(runs) do
+      local st = entry.state
+      if st.session_id and st.session_id ~= "" and st.discuss_block_id and st.discuss_block_id ~= "" then
+        local key = tostring(st.session_id) .. "|" .. tostring(st.discuss_block_id)
+        local ep = tonumber(st.created_epoch) or 0
+        if not latest_by_pane[key] or ep > latest_by_pane[key].epoch then
+          latest_by_pane[key] = { rdir = entry.rdir, epoch = ep }
+        end
+      end
+    end
+    local filtered = {}
+    for _, entry in ipairs(runs) do
+      local st = entry.state
+      local key = (st.session_id and st.session_id ~= "" and st.discuss_block_id and st.discuss_block_id ~= "")
+        and (tostring(st.session_id) .. "|" .. tostring(st.discuss_block_id))
+        or nil
+      local is_superseded_discuss = key ~= nil
+        and latest_by_pane[key] ~= nil
+        and latest_by_pane[key].rdir ~= entry.rdir
+        and st.stage == "discuss"
+        and st.cloned ~= true
+        and #(st.task_order or {}) == 0
+      if not is_superseded_discuss then
+        filtered[#filtered + 1] = entry
+      end
+    end
+    return filtered
+  end
   return runs
 end
 

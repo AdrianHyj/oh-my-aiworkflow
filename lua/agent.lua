@@ -43,6 +43,10 @@ function M.resolve_profile(cfg, st, role, task, opts)
   end
 
   local exhausted = (st and st.exhausted_profiles) or {}
+  local is_cond_role = (role == "discuss" or role == "plan" or role == "triage" or role == "summary")
+  local allow_auto_fb = (opts.allow_fallback == true)
+    or (is_cond_role and (cfg.settings and cfg.settings.auto_fallback_conductor_quota == true))
+    or ((not is_cond_role) and (cfg.settings and cfg.settings.auto_fallback_on_quota == true))
 
   -- Candidate order
   local cands = {}
@@ -59,16 +63,33 @@ function M.resolve_profile(cfg, st, role, task, opts)
     cands[#cands + 1] = { spec = task.profile, source = "task_plan" }
   end
   cands[#cands + 1] = { spec = role_cfg.profile, source = "role_default" }
-  for _, fb in ipairs(role_cfg.fallback or {}) do
-    cands[#cands + 1] = { spec = fb, source = "fallback" }
+  if allow_auto_fb then
+    for _, fb in ipairs(role_cfg.fallback or {}) do
+      cands[#cands + 1] = { spec = fb, source = "fallback" }
+    end
   end
 
   local first_err
-  for _, c in ipairs(cands) do
+  for idx, c in ipairs(cands) do
     local prof, err = materialize(c.spec, c.source)
     if prof then
       if not exhausted[prof.name] or opts.ignore_exhausted then
         return prof
+      end
+      -- Strict no-auto-downgrade: when `allow_auto_fb` is false, the highest-priority designated
+      -- profile for this role/task MUST NOT silently fall down to a weaker/different profile!
+      if not allow_auto_fb and idx == 1 then
+        local ex = exhausted[prof.name]
+        local retry_note = (type(ex) == "table" and ex.retry_after) and (" (retry at " .. tostring(ex.retry_after) .. ")") or ""
+        return nil, string.format(
+          "role '%s' model '%s' (%s/%s%s) quota exhausted%s — halted without automatic downgrade",
+          tostring(role),
+          tostring(prof.name),
+          tostring(prof.tool),
+          tostring(prof.model),
+          prof.effort and ("/" .. tostring(prof.effort)) or "",
+          retry_note
+        )
       end
     else
       first_err = first_err or err
@@ -150,17 +171,23 @@ end
 
 -- Build exact argv for headless invocation (verified against claude 2.1.358, codex 0.180.0, agy 1.6.5)
 function M.build_headless_cmd(cfg, profile, role, opts)
-  -- opts: cwd, add_dirs, prompt, session_id, schema_path, output_file, timeout_seconds, access
+  -- opts: cwd, add_dirs, prompt, session_id, schema_path, output_file, timeout_seconds, access, fresh_session
   local bin = tool_bin(profile.tool, profile)
   local role_cfg = cfg.roles[role] or {}
   local access = opts.access or role_cfg.access or "read-only"
   local add_dirs = opts.add_dirs or {}
   local prompt = opts.prompt or ""
   local argv = { bin }
-  local session_id = opts.session_id
+  -- Hard zero-memory isolation for independent review roles (`plan_review`, `review`):
+  -- EVEN IF the reviewer uses the exact same model/provider as the interactive Conductor,
+  -- NEVER inherit or persist a shared session ID / conversation memory!
+  local force_fresh = (opts.fresh_session == true)
+    or (role_cfg.fresh_session == true)
+    or (role == "plan_review")
+    or (role == "review")
+  local session_id = (not force_fresh) and opts.session_id or nil
 
   if profile.tool == "claude" then
-    session_id = session_id or util.uuid()
     argv[#argv + 1] = "-p"
     argv[#argv + 1] = "--model"
     argv[#argv + 1] = profile.model
@@ -179,8 +206,13 @@ function M.build_headless_cmd(cfg, profile, role, opts)
     argv[#argv + 1] = "--output-format"
     argv[#argv + 1] = "stream-json"
     argv[#argv + 1] = "--verbose"
-    argv[#argv + 1] = "--session-id"
-    argv[#argv + 1] = session_id
+    if force_fresh then
+      argv[#argv + 1] = "--no-session-persistence"
+    else
+      session_id = session_id or util.uuid()
+      argv[#argv + 1] = "--session-id"
+      argv[#argv + 1] = session_id
+    end
     if opts.schema_path and util.file_exists(opts.schema_path) then
       local schema_text = util.read_file(opts.schema_path)
       if schema_text then

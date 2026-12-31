@@ -79,9 +79,21 @@ local function run_wf(args_table, detach, log_path, session_id)
   return { ok = true }
 end
 
-local function pick_run(cfg, title)
-  local runs = state.list_runs(cfg)
+local function run_display_title(st)
+  if st and st.work and st.work ~= "" and st.project and st.project ~= "" then
+    return tostring(st.work) .. " · " .. tostring(st.project)
+  end
+  return tostring((st and st.run_id) or "")
+end
+
+local function pick_run(cfg, title, opts)
+  opts = opts or {}
+  local active_only = (opts.active_only ~= false)
+  local runs = state.list_runs(cfg, { active_only = active_only })
   if #runs == 0 then
+    if active_only then
+      error("当前没有进行中的工作流任务（已完成任务无需处理，如需清理日志请选 Cleanup Completed Run）", 0)
+    end
     error("no workflow runs found", 0)
   end
   local items = {}
@@ -90,15 +102,15 @@ local function pick_run(cfg, title)
     local detail = st.waiting_human and ("WAITING: " .. tostring(st.waiting_kind)) or st.stage
     items[#items + 1] = {
       id = entry.rdir,
-      title = st.run_id,
-      subtitle = (st.branch or "") .. " · " .. (st.clone_dir or ""),
+      title = run_display_title(st),
+      subtitle = (st.branch or "") .. " · " .. (st.clone_dir or st.origin_repo or ""),
       detail = detail,
       icon = st.waiting_human and "tag" or "branch",
     }
   end
   local chosen, why = rex.ui.pick{
-    title = title or "Select workflow run",
-    placeholder = "Filter runs…",
+    title = title or "Select active workflow run",
+    placeholder = "Filter active runs…",
     items = items,
   }
   if not chosen then return nil, why end
@@ -303,36 +315,54 @@ end
 local function do_wf_status(ctx, _args)
   local cfg, cerr = load_cfg()
   if not cfg then error(cerr, 0) end
-  local rdir = pick_run(cfg, "Workflow Runs (Esc to close)")
+  local rdir = pick_run(cfg, "Active Workflow Runs (Enter to restore/jump)")
   if not rdir then return end
-  local st = state.load(rdir)
-  if not st then error("failed to load state", 0) end
-  if st.session_id and ctx and (ctx.origin == "palette" or ctx.origin == "key") then
-    pcall(function() rex.client.queue("session.select", { session_id = st.session_id }) end)
+  local res = run_wf({
+    cmd = "reopen",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    focus = true,
+  }, false)
+  if res and res.session_id and ctx and (ctx.origin == "palette" or ctx.origin == "key") then
+    pcall(function() rex.client.queue("session.select", { session_id = res.session_id }) end)
   end
-  return { status = state.format_status(st), state = st }
+  return res
 end
 
 local function do_wf_board(ctx, args)
   local cfg, cerr = load_cfg()
   if not cfg then error(cerr, 0) end
-  local rdir = (args and args.run_dir) or pick_run(cfg, "Select run to open Progress Board")
+  local rdir = (args and args.run_dir) or pick_run(cfg, "Select active run to open Progress Board")
   if not rdir then return end
-  local st = state.load(rdir)
-  if not st then error("failed to load state", 0) end
   local res = run_wf({
     cmd = "board",
     repo_root = REPO_ROOT,
     run_dir = rdir,
     open = true,
+    focus = true,
   }, false)
-  if st.session_id and ctx and (ctx.origin == "palette" or ctx.origin == "key") then
-    pcall(function() rex.client.queue("session.select", { session_id = st.session_id }) end)
+  if res and res.session_id and ctx and (ctx.origin == "palette" or ctx.origin == "key") then
+    pcall(function() rex.client.queue("session.select", { session_id = res.session_id }) end)
   end
   return res
 end
 
-local function do_wf_approve_plan(_ctx, args)
+local function do_wf_review_plan(_ctx, args)
+  local cfg, cerr = load_cfg()
+  if not cfg then error(cerr, 0) end
+  local rdir = (args and args.run_dir) or pick_run(cfg, "Select run for independent Plan & Complexity Review")
+  if not rdir then return end
+  local st = state.load(rdir)
+  local rlog = util.join_path(rdir, "logs", "review-plan-action.log")
+  return run_wf({
+    cmd = "review-plan",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    notify_conductor = true,
+  }, true, rlog, st and st.session_id or nil)
+end
+
+local function do_wf_approve_plan(ctx, args)
   local cfg, cerr = load_cfg()
   if not cfg then error(cerr, 0) end
   local rdir = args.run_dir or pick_run(cfg, "Select run to approve plan")
@@ -357,6 +387,30 @@ local function do_wf_approve_plan(_ctx, args)
   end
   if not st or #(st.task_order or {}) == 0 then
     error("no tasks loaded yet; generate 02-plan.json (or run wf load-plan) first", 0)
+  end
+
+  if (cfg.settings and cfg.settings.require_plan_review ~= false) and type(st.plan_review) ~= "table" then
+    local rev_prof = (st.overrides and st.overrides.plan_review) or (cfg.roles.plan_review and cfg.roles.plan_review.profile) or "claude_fable"
+    local gate_choice = rex.ui.pick{
+      title = "该方案尚未执行开工前独立评审 (plan_review)，如何处理？",
+      items = {
+        {
+          id = "review_first",
+          title = "先运行独立零记忆方案与难度评审 (" .. tostring(rev_prof) .. ")",
+          subtitle = "评审完成后自动通知 Discuss 指挥向你汇总汇报，再决定是否开工",
+          icon = "star",
+        },
+        {
+          id = "skip_review",
+          title = "跳过评审，直接勾选任务批准开工",
+          icon = "branch",
+        },
+      },
+    }
+    if not gate_choice then return end
+    if gate_choice == "review_first" then
+      return do_wf_review_plan(ctx, { run_dir = rdir })
+    end
   end
 
   local items = {}
@@ -469,12 +523,38 @@ local function do_wf_override(_ctx, args)
     if not profile then return end
   end
 
+  local force = false
+  if st and st.conductor_paused and (role == "conductor" or role == "discuss" or role == "plan" or role == "triage" or role == "summary") then
+    local locked_name = tostring(st.conductor_profile_locked or (st.overrides and st.overrides.discuss) or "conductor")
+    local confirm = rex.ui.pick{
+      title = string.format("指挥 (%s) 当前处于暂停锁定 (%s)，确认移交给 %s？", locked_name, tostring(st.waiting_reason or "conductor_paused"), profile),
+      items = {
+        {
+          id = "force",
+          title = "解锁并移交指挥权给 " .. profile,
+          subtitle = "基于磁盘已保存的 Spec / Plan / state.json / 子任务日志完整交接",
+          icon = "star",
+        },
+        {
+          id = "cancel",
+          title = "取消（保持原指挥锁定）",
+          icon = "clock",
+        },
+      },
+    }
+    if confirm ~= "force" then
+      return { ok = true, cancelled = true }
+    end
+    force = true
+  end
+
   return run_wf({
     cmd = "override",
     repo_root = REPO_ROOT,
     run_dir = rdir,
     role = role,
     profile = profile,
+    force = force,
   }, false)
 end
 
@@ -499,8 +579,9 @@ local function do_wf_resolve_gate(_ctx, args)
       { id = "escalate", title = "Escalate to interactive TUI pane", icon = "person" },
       { id = "fallback", title = "Switch worker profile / use fallback", icon = "gear" },
       { id = "skip", title = "Skip waiting task & continue", icon = "tag" },
-      { id = "unfreeze", title = "Unfreeze dispatch (after CR)", icon = "branch" },
-      { id = "pause_conductor", title = "Pause: Conductor Quota Exhausted", subtitle = "Stop new dispatches, let active workers finish & lock conductor switch", icon = "clock" },
+      { id = "unfreeze", title = "Unfreeze / Resume dispatch", icon = "branch" },
+      { id = "pause", title = "Pause run (manual freeze · allows model switch)", subtitle = "Hold new dispatches without locking conductor handover", icon = "clock" },
+      { id = "pause_conductor", title = "Pause: Conductor Quota Exhausted (locks conductor switch)", subtitle = "Stop new dispatches, let active workers finish & lock conductor switch", icon = "clock" },
       { id = "abort", title = "Abort run", icon = "clock" },
     }
   end
@@ -560,15 +641,22 @@ end
 local function do_wf_resume_daemon(_ctx, args)
   local cfg, cerr = load_cfg()
   if not cfg then error(cerr, 0) end
-  local rdir = args.run_dir or pick_run(cfg, "Select run to resume daemon")
+  local rdir = args.run_dir or pick_run(cfg, "Select active run to resume daemon")
   if not rdir then return end
-  local st = state.load(rdir)
+  local reopened = run_wf({
+    cmd = "reopen",
+    repo_root = REPO_ROOT,
+    run_dir = rdir,
+    ensure_daemon = false,
+    focus = true,
+  }, false)
+  local sid = (reopened and reopened.session_id) or nil
   local dlog = util.join_path(rdir, "daemon.log")
   return run_wf({
     cmd = "daemon",
     repo_root = REPO_ROOT,
     run_dir = rdir,
-  }, true, dlog, st and st.session_id or nil)
+  }, true, dlog, sid)
 end
 
 local function prompt_cleanup_for_run(rdir, st, title)
@@ -623,7 +711,7 @@ local function do_wf_cleanup(_ctx, args)
       if st.stage == "done" or st.stage == "aborted" then
         items[#items + 1] = {
           id = entry.rdir,
-          title = st.run_id,
+          title = run_display_title(st),
           subtitle = (st.branch or "(discuss-only)") .. " · " .. (st.clone_dir or "(no clone)"),
           detail = st.stage,
           icon = "branch",
@@ -727,11 +815,7 @@ local function do_wf_gate_alert(ctx, args)
   local choice = rex.ui.pick{ title = title, items = items }
   if not choice or choice == "later" then return { ok = true, deferred = true } end
   if choice == "jump" then
-    if st.session_id then
-      local rexc = require("rex_compat")
-      pcall(rexc.focus_session_on_clients, st.session_id, st.discuss_window_id)
-    end
-    return { ok = true, jumped = true }
+    return run_wf({ cmd = "reopen", repo_root = REPO_ROOT, run_dir = rdir, focus = true }, false)
   elseif choice == "resume_conductor" then
     return run_wf({ cmd = "resolve", repo_root = REPO_ROOT, run_dir = rdir, action = "resume_conductor" }, false)
   elseif choice == "cleanup" then
@@ -807,6 +891,16 @@ rex.action{
   keywords = "ai workflow board progress dashboard split live",
   args = { run_dir = "string?" },
   run = do_wf_board,
+}
+
+rex.action{
+  name = "wf_review_plan",
+  title = "Workflow: Review Plan & Complexity…",
+  description = "Run a fresh zero-memory independent critic over 01-spec.md & 02-plan.json before approving dispatch",
+  category = "Workflow",
+  keywords = "ai workflow plan review complexity critic fable",
+  args = { run_dir = "string?" },
+  run = do_wf_review_plan,
 }
 
 rex.action{
@@ -934,7 +1028,8 @@ rex.action{
         { id = "new", title = "New Requirement…", subtitle = "Pick repo (non-git = discuss only), open session & TUI", icon = "plus" },
         { id = "board", title = "Open Progress Board…", subtitle = "Open live progress box split-pane below Discuss", icon = "terminal" },
         { id = "status", title = "Show Runs Status…", subtitle = "Pick a run & jump to its session", icon = "document" },
-        { id = "approve", title = "Approve Plan & Dispatch…", subtitle = "Confirm tasks & start daemon", icon = "branch" },
+        { id = "review_plan", title = "Review Plan & Complexity…", subtitle = "Zero-memory independent review of spec, decomposition & task difficulty", icon = "star" },
+        { id = "approve", title = "Approve Plan & Dispatch…", subtitle = "Confirm reviewed tasks & start daemon", icon = "branch" },
         { id = "override", title = "Override Model for Role…", subtitle = "Switch model for any role (for discuss, replaces Discuss window)", icon = "gear" },
         { id = "gate", title = "Resolve Waiting Gate…", subtitle = "Retry, escalate to TUI, fallback, skip, unfreeze", icon = "tag" },
         { id = "cr", title = "Submit Change Request (CR)…", subtitle = "Freeze new dispatches & log spec change", icon = "code" },
@@ -948,6 +1043,7 @@ rex.action{
     if choice == "new" then return do_wf_new(ctx, { cwd = args.cwd })
     elseif choice == "board" then return do_wf_board(ctx, {})
     elseif choice == "status" then return do_wf_status(ctx, {})
+    elseif choice == "review_plan" then return do_wf_review_plan(ctx, {})
     elseif choice == "approve" then return do_wf_approve_plan(ctx, {})
     elseif choice == "override" then return do_wf_override(ctx, {})
     elseif choice == "gate" then return do_wf_resolve_gate(ctx, {})

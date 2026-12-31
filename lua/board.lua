@@ -28,15 +28,17 @@ local ANSI = {
 }
 
 local STAGE_LABELS = {
-  intake   = "初始化",
-  discuss  = "需求讨论",
-  plan     = "已分拆待审批",
-  dispatch = "准备派发",
-  working  = "并行执行中",
-  verify   = "检验裁决中",
-  summary  = "汇总报告中",
-  done     = "全部完成",
-  aborted  = "已终止",
+  intake        = "初始化",
+  discuss       = "需求讨论",
+  plan          = "已分拆待评审",
+  plan_review   = "方案拆解评审中",
+  plan_reviewed = "已评审待你拍板",
+  dispatch      = "准备派发",
+  working       = "并行执行中",
+  verify        = "检验裁决中",
+  summary       = "汇总报告中",
+  done          = "全部完成",
+  aborted       = "已终止",
 }
 
 local function strip_ansi(s)
@@ -293,7 +295,8 @@ end
 local function resolve_profile_detail(cfg, prof_name)
   local p = cfg and cfg.profiles and cfg.profiles[prof_name]
   if p then
-    return string.format("%s (%s/%s)", prof_name, tostring(p.tool), tostring(p.model))
+    local eff = (p.effort and p.effort ~= "") and ("/" .. tostring(p.effort)) or ""
+    return string.format("%s (%s/%s%s)", prof_name, tostring(p.tool), tostring(p.model), eff)
   end
   return tostring(prof_name or "-")
 end
@@ -439,17 +442,27 @@ local function build_task_view(cfg, rdir, st, tid, t, arec, opts, wt_cache)
 
   else
     -- pending
-    local unmet = {}
-    for _, dep in ipairs(t.depends_on or {}) do
-      local dt = st.tasks and st.tasks[dep]
-      if not dt or dt.status ~= "done" then unmet[#unmet + 1] = dep end
-    end
-    if #unmet > 0 then
-      status_short = "○ 等 " .. table.concat(unmet, ",")
-      doing_what = string.format("等待前置任务 %s 合回后，由 %s 修改 %d 个文件", table.concat(unmet, ","), resolve_profile_detail(cfg, coder_prof), owns_cnt)
+    if st.cloned ~= true and (st.stage == "plan" or st.stage == "plan_review" or st.stage == "plan_reviewed") then
+      status_short = (st.stage == "plan_review") and "○ 等 PR 评审" or "○ 待你批开工"
+      doing_what = string.format(
+        "预设难度 %s → %s（涉及 %d 文件），待 PR 独立评审与你确认开工后派发",
+        tostring(t.complexity or "-"),
+        resolve_profile_detail(cfg, coder_prof),
+        owns_cnt
+      )
     else
-      status_short = "○ 待派发"
-      doing_what = string.format("已就绪，即将分配 worktree 由 %s 执行", resolve_profile_detail(cfg, coder_prof))
+      local unmet = {}
+      for _, dep in ipairs(t.depends_on or {}) do
+        local dt = st.tasks and st.tasks[dep]
+        if not dt or dt.status ~= "done" then unmet[#unmet + 1] = dep end
+      end
+      if #unmet > 0 then
+        status_short = "○ 等 " .. table.concat(unmet, ",")
+        doing_what = string.format("等待前置任务 %s 合回后，由 %s 修改 %d 个文件", table.concat(unmet, ","), resolve_profile_detail(cfg, coder_prof), owns_cnt)
+      else
+        status_short = "○ 待派发"
+        doing_what = string.format("已就绪，即将分配 worktree 由 %s 执行", resolve_profile_detail(cfg, coder_prof))
+      end
     end
   end
 
@@ -460,6 +473,102 @@ local function build_task_view(cfg, rdir, st, tid, t, arec, opts, wt_cache)
     title = tostring(t.title or ""),
     raw_status = raw_status,
     is_active = (arec ~= nil) or (raw_status == "verifying" or raw_status == "testing"),
+    step_bar = step_bar,
+    status_short = status_short,
+    color = color,
+    agent_now = agent_now,
+    round_txt = round_txt,
+    elapsed_txt = elapsed_txt,
+    doing_what = doing_what,
+  }
+end
+
+-- Build a formal pipeline row `PR` for pre-dispatch Plan & Complexity Review (`plan_review`),
+-- so `wf review-plan` appears on the Progress Board with the exact same live spotlight, timer,
+-- status bar, and action stream as formal coding subtasks `T1..Tn`!
+local function build_plan_review_view(cfg, _rdir, st, pr_arec, opts)
+  local has_pr = (pr_arec ~= nil)
+    or (st.stage == "plan" or st.stage == "plan_review" or st.stage == "plan_reviewed")
+    or (st.waiting_role == "plan_review")
+    or (type(st.plan_review) == "table")
+  if not has_pr then return nil end
+
+  local now_ep = opts.now_epoch or os.time()
+  local rev_prof = (st.overrides and st.overrides.plan_review)
+    or (cfg and cfg.roles and cfg.roles.plan_review and cfg.roles.plan_review.profile)
+    or "claude_fable"
+  local pr_info = type(st.plan_review) == "table" and st.plan_review or nil
+  local rnd = tonumber((pr_arec and pr_arec.round) or (pr_info and pr_info.round) or st.plan_review_round) or 0
+  local round_txt = rnd > 0 and ("r" .. tostring(rnd)) or "-"
+  local task_cnt = #(st.task_order or {})
+
+  local step_bar = "[□□□□]待审"
+  local status_short = "○ 待方案评审"
+  local color = "dim"
+  local agent_now = rev_prof .. " (待启动)"
+  local elapsed_txt = "-"
+  local doing_what = string.format("已拆解 %d 个子任务，等待启动 %s 全新零记忆评审", task_cnt, resolve_profile_detail(cfg, rev_prof))
+  local is_active = false
+
+  if pr_arec then
+    is_active = true
+    step_bar = "[■■□□]评审"
+    status_short = "● 方案评审中"
+    color = "bcyan"
+    local p_name = pr_arec.profile_name or rev_prof
+    agent_now = p_name
+    if pr_arec.started_epoch then
+      elapsed_txt = fmt_duration(now_ep - pr_arec.started_epoch)
+    end
+    local live_act = (opts.inspect_artifacts ~= false and pr_arec.log_path)
+      and stream_view.latest_action_from_log(pr_arec.log_path, st.origin_repo)
+      or nil
+    if live_act then
+      doing_what = string.format("%s (零记忆) · %s · 核查 %d 个子任务难度评级", resolve_profile_detail(cfg, p_name), live_act, task_cnt)
+    else
+      doing_what = string.format("%s 正在全新零记忆只读会话中核查 Spec、拆解边界与 %d 个任务难度评级", resolve_profile_detail(cfg, p_name), task_cnt)
+    end
+  elseif st.waiting_human and st.waiting_role == "plan_review" then
+    step_bar = "[■!□□]卡停"
+    status_short = (st.waiting_kind == "quota") and "! 额度已卡停" or "! 评审暂停"
+    color = "yellow"
+    agent_now = "等你决策 (" .. tostring(st.waiting_kind or "quota") .. ")"
+    if tonumber(st.last_plan_review_duration) then
+      elapsed_txt = fmt_duration(st.last_plan_review_duration)
+    end
+    doing_what = "暂停原因: " .. tostring(st.waiting_reason or "方案评审已卡停，等待人工拍板")
+  elseif pr_info then
+    agent_now = tostring(pr_info.profile or rev_prof)
+    if tonumber(pr_info.duration_seconds) then
+      elapsed_txt = fmt_duration(pr_info.duration_seconds)
+    end
+    if st.stage == "plan_reviewed" or st.waiting_kind == "plan_approval" then
+      step_bar = "[■■■!]待批"
+      status_short = "! 等你批开工"
+      color = "yellow"
+      doing_what = string.format(
+        "结论=%s (%d 条意见, 难度异议 %d 项) · 请结合评审与拆解方案在上方 Discuss 拍板是否开工",
+        tostring(pr_info.verdict or "-"),
+        tonumber(pr_info.findings_count) or 0,
+        tonumber(pr_info.complexity_mismatch_count) or 0
+      )
+    else
+      step_bar = "[■■■■]完成"
+      status_short = "✓ 已审并批准"
+      color = "bgreen"
+      doing_what = string.format(
+        "独立评审通过 (%s · %d 条意见) 并经你批准正式开工",
+        tostring(pr_info.verdict or "approve"),
+        tonumber(pr_info.findings_count) or 0
+      )
+    end
+  end
+
+  return {
+    id = "PR",
+    title = "开工前方案、任务拆解与难度评级评审",
+    raw_status = is_active and "plan_review" or (pr_info and "done" or "pending"),
+    is_active = is_active,
     step_bar = step_bar,
     status_short = status_short,
     color = color,
@@ -514,9 +623,12 @@ function M.render_run_box(cfg, rdir, st, opts)
   local total_tasks = #task_order
   local done_tasks = 0
   local active_by_task = {}
+  local pr_active_rec = nil
   local loose_runs = {}
   for _, rec in pairs(st.active_runs or {}) do
-    if rec.task_id and rec.task_id ~= "" then
+    if rec.role == "plan_review" or rec.phase == "plan_review" then
+      pr_active_rec = rec
+    elseif rec.task_id and rec.task_id ~= "" then
       active_by_task[rec.task_id] = rec
     else
       loose_runs[#loose_runs + 1] = rec
@@ -578,9 +690,22 @@ function M.render_run_box(cfg, rdir, st, opts)
     header_lines[#header_lines + 1] = box_row(paint(M.clip_plain(msg, inner_w), "yellow"), inner_w, border_col)
   end
 
-  -- Build per-task views
+  -- Build pre-dispatch `PR` row + per-task `T1..Tn` views
   local tviews = {}
   local active_summaries = {}
+  local pr_view = build_plan_review_view(cfg, rdir, st, pr_active_rec, opts)
+  if pr_view then
+    tviews[#tviews + 1] = pr_view
+    if pr_view.is_active then
+      active_summaries[#active_summaries + 1] = string.format(
+        "▶ %s [%s · %s] %s",
+        pr_view.id,
+        pr_view.status_short:gsub("^●%s*", ""),
+        pr_view.elapsed_txt,
+        pr_view.doing_what
+      )
+    end
+  end
   for _, tid in ipairs(task_order) do
     local tv = build_task_view(cfg, rdir, st, tid, st.tasks[tid] or {}, active_by_task[tid], opts, wt_cache)
     tviews[#tviews + 1] = tv
@@ -617,16 +742,16 @@ function M.render_run_box(cfg, rdir, st, opts)
     end
   elseif st.stage == "discuss" then
     header_lines[#header_lines + 1] = box_hline("├", "┤", "当前活跃 Agent", cols, border_col, "bcyan")
-    local dmsg = string.format("▶ 指挥 %s 正在上方 Discuss 窗格与你讨论需求（定稿后点 Approve Plan & Dispatch 派发工人）", resolve_profile_detail(cfg, conductor_prof))
+    local dmsg = string.format("▶ 指挥 %s 正在上方 Discuss 窗格与你讨论需求（定稿拆解后先走独立方案评审，再由你拍板开工）", resolve_profile_detail(cfg, conductor_prof))
     for _, wl in ipairs(M.wrap_plain(dmsg, inner_w, 2)) do
       header_lines[#header_lines + 1] = box_row(paint(wl, "cyan"), inner_w, border_col)
     end
   end
 
-  -- Task matrix / cards
+  -- Task matrix / cards (renders whenever `PR` or `T1..Tn` rows exist)
   local body_lines = {}
-  if total_tasks > 0 then
-    header_lines[#header_lines + 1] = box_hline("├", "┤", compact and "子任务进度" or "子任务 4 步流水线 (①写码 → ②测试 → ③审查 → ④合回)", cols, border_col, "dim")
+  if #tviews > 0 then
+    header_lines[#header_lines + 1] = box_hline("├", "┤", compact and "任务与评审进度" or "任务流水线 (PR 方案评审 + 子任务 ①写码 → ②测试 → ③审查 → ④合回)", cols, border_col, "dim")
     if compact then
       for _, tv in ipairs(tviews) do
         local line1 = string.format("%s %s %s %s %s", tv.id, tv.step_bar, tv.status_short, tv.agent_now, tv.elapsed_txt ~= "-" and tv.elapsed_txt or "")
@@ -896,6 +1021,121 @@ function M.sweep_stale_run_blocks(cfg, rdir, st, opts)
   return closed
 end
 
+function M.effective_block_size(session_id, block_id)
+  local out = { cols = 109, rows = 24, has_client = false }
+  if not session_id or session_id == "" or not block_id or block_id == "" then
+    return out
+  end
+  local ok_sz, sz = pcall(rexc.term_call, block_id, "size", {}, session_id)
+  if not ok_sz or type(sz) ~= "table" then
+    return out
+  end
+  -- Leave 1 column margin so VT100 pending-wrap + `\27[K` never erases the right border `┐/│/┘`
+  -- and NEVER exceeds actual PTY width (e.g. 42 cols when iPhone client owns size!).
+  if tonumber(sz.columns) and tonumber(sz.columns) > 20 then
+    out.cols = tonumber(sz.columns) - 1
+  end
+  local min_rows = tonumber(sz.rows) or 24
+  if type(sz.desired) == "table" and #sz.desired > 0 then
+    for _, d in ipairs(sz.desired) do
+      local dr = tonumber(d and d.rows)
+      if dr and dr >= 5 then
+        out.has_client = true
+        if dr < min_rows then min_rows = dr end
+      end
+    end
+  end
+  if min_rows > 4 then out.rows = min_rows end
+  return out
+end
+
+local function find_block_rect_height(node, target_bid)
+  if type(node) ~= "table" or not target_bid then return nil end
+  if node.block_id == target_bid and type(node.rect) == "table" and tonumber(node.rect[4]) then
+    return tonumber(node.rect[4])
+  end
+  if type(node.split) == "table" then
+    local h = find_block_rect_height(node.split.before, target_bid)
+    if h then return h end
+    return find_block_rect_height(node.split.after, target_bid)
+  end
+  return nil
+end
+
+local function estimate_window_total_rows(session_id, window_id, anchor_id, anchor_sz, blocks)
+  if not anchor_sz or not anchor_sz.has_client then
+    return 48
+  end
+  local ok_v, v = pcall(rexc.view, session_id)
+  if ok_v and type(v) == "table" and type(v.windows) == "table" then
+    for _, w in ipairs(v.windows) do
+      if not window_id or w.window_id == window_id then
+        local layout = w.layers and w.layers[1] and w.layers[1].layout
+        local h = find_block_rect_height(layout, anchor_id)
+        if h and h > 0.05 and h <= 1.0 then
+          return math.floor((anchor_sz.rows / h) + 0.5)
+        end
+      end
+    end
+  end
+  local total_rows = anchor_sz.rows
+  local counted = { [anchor_id] = true }
+  for _, b in ipairs(blocks or {}) do
+    if b.block_id
+      and not counted[b.block_id]
+      and window_id
+      and b.window_id == window_id
+      and is_board_block_label(tostring(b.label or ""))
+    then
+      local bsz = M.effective_block_size(session_id, b.block_id)
+      if bsz.has_client then
+        total_rows = total_rows + bsz.rows
+      end
+      counted[b.block_id] = true
+    end
+  end
+  return total_rows
+end
+-- Compute how many terminal rows the status board actually needs right now (unfolded + 1 safety row).
+function M.desired_board_rows(cfg, rdir, st, opts)
+  opts = opts or {}
+  local cols = math.max(34, tonumber(opts.columns) or 109)
+  local full_lines = M.render_run_box(cfg, rdir, st, {
+    columns = cols,
+    rows = 999,
+    interval = tonumber(opts.interval) or 2,
+    now_epoch = opts.now_epoch,
+    clock = opts.clock,
+    inspect_worktrees = (opts.inspect_worktrees == true),
+    inspect_artifacts = (opts.inspect_artifacts ~= false),
+  })
+  local pad = tonumber(opts.padding_rows)
+  if pad == nil then pad = 1 end
+  local min_rows = math.max(5, tonumber(opts.min_board_rows) or 6)
+  return math.max(min_rows, #full_lines + pad), full_lines
+end
+
+-- Convert desired board row height + total available window rows into a vertical split `ratio`
+-- (fraction allocated to the TOP `Discuss` pane), clamping so `Board` fits snugly without wasting space
+-- and `Discuss` always retains comfortable height.
+function M.compute_board_split_ratio(want_board_rows, total_rows, opts)
+  opts = opts or {}
+  local total = math.max(18, tonumber(total_rows) or 48)
+  local min_board = math.max(5, tonumber(opts.min_board_rows) or 6)
+  local max_share = tonumber(opts.max_board_share) or 0.42
+  local min_discuss = math.min(math.floor(total * 0.55), tonumber(opts.min_discuss_rows) or 12)
+  local max_board = math.max(min_board, math.min(math.floor(total * max_share), total - min_discuss))
+  local clamped_board = math.max(min_board, math.min(tonumber(want_board_rows) or min_board, max_board))
+  -- Add +0.45 row bias so Rex's integer cell-row truncation never floors an 8-row target down to 7 rows.
+  local board_frac = (clamped_board + 0.45) / total
+  local before_ratio = 1.0 - board_frac
+  if before_ratio < 0.55 then before_ratio = 0.55 end
+  if before_ratio > 0.90 then before_ratio = 0.90 end
+  -- Round to 4 decimal places for clean layout JSON
+  before_ratio = math.floor(before_ratio * 10000 + 0.5) / 10000
+  return before_ratio, clamped_board
+end
+
 function M.ensure_open(cfg, repo_root, rdir, st, opts)
   opts = opts or {}
   if not st or not st.session_id or st.session_id == "" then
@@ -938,6 +1178,26 @@ function M.ensure_open(cfg, repo_root, rdir, st, opts)
     target_window_id = target_window_id,
     keep_block_id = can_reuse and existing.block_id or nil,
   })
+
+  -- Measure total available window rows BEFORE closing any old board split in `target_window_id`
+  -- so dynamic split ratio matches the exact content height of the status board immediately!
+  local split_ratio = tonumber(opts.ratio)
+  local target_board_rows = nil
+  if anchor_ok then
+    local anchor_sz = M.effective_block_size(st.session_id, anchor_id)
+    local total_rows = estimate_window_total_rows(st.session_id, target_window_id, anchor_id, anchor_sz, blocks)
+    local want_rows = M.desired_board_rows(cfg, rdir, st, {
+      columns = anchor_sz.cols,
+      interval = opts.interval,
+      inspect_worktrees = false,
+    })
+    local auto_ratio, clamped = M.compute_board_split_ratio(want_rows, total_rows)
+    target_board_rows = clamped
+    if not split_ratio or split_ratio <= 0 or split_ratio >= 1 then
+      split_ratio = auto_ratio
+    end
+  end
+
   for _, sb in ipairs(stale) do
     local ok_c = pcall(rexc.close_block, st.session_id, sb.block_id)
     if ok_c then
@@ -947,11 +1207,22 @@ function M.ensure_open(cfg, repo_root, rdir, st, opts)
   end
 
   if can_reuse then
+    if anchor_ok and split_ratio then
+      pcall(rexc.resize_pane, {
+        session_id = st.session_id,
+        direction = opts.direction or "vertical",
+        before_block_id = anchor_id,
+        after_block_id = existing.block_id,
+        ratio = split_ratio,
+      })
+    end
     return {
       ok = true,
       reused = true,
       block_id = existing.block_id,
       window_id = existing.window_id,
+      ratio = split_ratio,
+      target_rows = target_board_rows,
       closed_stale_blocks = closed_stale,
     }
   end
@@ -990,7 +1261,7 @@ function M.ensure_open(cfg, repo_root, rdir, st, opts)
       anchor_block_id = anchor_id,
       direction = opts.direction or "vertical",
       side = opts.side or "after",
-      ratio = tonumber(opts.ratio) or 0.68,
+      ratio = split_ratio or 0.82,
       label = board_block_label,
       focus = opts.focus == true,
       command = cmd,
@@ -1023,6 +1294,8 @@ function M.ensure_open(cfg, repo_root, rdir, st, opts)
     reused = false,
     block_id = pane.block_id,
     window_id = pane.window_id or target_window_id,
+    ratio = split_ratio,
+    target_rows = target_board_rows,
     closed_stale_blocks = closed_stale,
   }
 end
@@ -1044,6 +1317,9 @@ function M.watch(cfg, rdir, opts)
   local tick_num = 0
   local prev_cols, prev_rows = nil, nil
   local last_desktop_sig = nil
+  local last_fitted_want_rows = nil
+  local last_fitted_has_client = false
+  local last_fitted_compact = nil
   while true do
     tick_num = tick_num + 1
     local st = state.load(rdir)
@@ -1069,36 +1345,81 @@ function M.watch(cfg, rdir, opts)
       pcall(handoff.ensure_daemon_alive, cfg._repo_root, rdir, st)
     end
 
-    local cols, rows = 109, 16
+    local cols, rows, has_client = 109, 16, false
+    local dsz = nil
     if block_id and st.session_id then
-      local ok_sz, sz = pcall(rexc.term_call, block_id, "size", {}, st.session_id)
-      if ok_sz and type(sz) == "table" then
-        -- Leave 1 column margin so VT100 pending-wrap + `\27[K` never erases the right border `┐/│/┘`
-        -- and NEVER exceeds actual PTY width (e.g. 42 cols when iPhone client owns size!).
-        if tonumber(sz.columns) and tonumber(sz.columns) > 20 then
-          cols = tonumber(sz.columns) - 1
+      local bsz = M.effective_block_size(st.session_id, block_id)
+      cols = bsz.cols
+      rows = bsz.rows
+      has_client = bsz.has_client
+      if not has_client and st.discuss_block_id and st.discuss_block_id ~= "" then
+        dsz = M.effective_block_size(st.session_id, st.discuss_block_id)
+        if dsz.cols and dsz.cols > 80 then
+          cols = dsz.cols
         end
-        local min_rows = tonumber(sz.rows) or 16
-        if type(sz.desired) == "table" then
-          for _, d in ipairs(sz.desired) do
-            local dr = tonumber(d and d.rows)
-            if dr and dr >= 8 and dr < min_rows then
-              min_rows = dr
-            end
+      end
+    end
+
+    local want_rows, full_lines = M.desired_board_rows(cfg, rdir, st, {
+      columns = cols,
+      interval = interval,
+      inspect_worktrees = true,
+      inspect_artifacts = true,
+    })
+
+    -- Dynamically fit split height when content height changes, a GUI client first attaches,
+    -- or wide/compact mode switches (never fights manual user dragging on steady ticks!).
+    local compact_mode = (cols < 92)
+    if opts.auto_resize ~= false
+      and has_client
+      and block_id
+      and st.session_id
+      and st.discuss_block_id
+      and st.discuss_block_id ~= ""
+      and (
+        last_fitted_want_rows ~= want_rows
+        or not last_fitted_has_client
+        or (last_fitted_compact ~= nil and last_fitted_compact ~= compact_mode)
+      )
+    then
+      dsz = dsz or M.effective_block_size(st.session_id, st.discuss_block_id)
+      if dsz.has_client then
+        local total_rows = dsz.rows + rows
+        local target_ratio, clamped_rows = M.compute_board_split_ratio(want_rows, total_rows)
+        if (rows < clamped_rows - 1) or (rows > clamped_rows + 1) then
+          local rok = pcall(rexc.resize_pane, {
+            session_id = st.session_id,
+            direction = "vertical",
+            before_block_id = st.discuss_block_id,
+            after_block_id = block_id,
+            ratio = target_ratio,
+          })
+          if rok then
+            if rex.sleep then rex.sleep(0.05) end
+            local refreshed = M.effective_block_size(st.session_id, block_id)
+            cols = refreshed.cols
+            rows = refreshed.rows
           end
         end
-        if min_rows > 4 then rows = min_rows end
+        last_fitted_want_rows = want_rows
+        last_fitted_has_client = true
+        last_fitted_compact = compact_mode
       end
     end
 
     local resized = (prev_cols ~= nil and (cols ~= prev_cols or rows ~= prev_rows))
     prev_cols, prev_rows = cols, rows
 
-    local lines = M.render_run_box(cfg, rdir, st, {
-      columns = cols,
-      rows = rows,
-      interval = interval,
-    })
+    local lines
+    if #full_lines <= rows then
+      lines = full_lines
+    else
+      lines = M.render_run_box(cfg, rdir, st, {
+        columns = cols,
+        rows = rows,
+        interval = interval,
+      })
+    end
 
     local buf = { resized and "\27[2J\27[H" or "\27[H" }
     for idx, line in ipairs(lines) do

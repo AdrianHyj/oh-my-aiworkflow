@@ -311,6 +311,25 @@ function M.close_block(session_id, block_id)
   })
 end
 
+function M.resize_pane(opts)
+  if type(opts) ~= "table" or not opts.before_block_id or not opts.after_block_id then
+    return nil, "missing before_block_id or after_block_id"
+  end
+  local ratio = tonumber(opts.ratio)
+  if not ratio or ratio <= 0 or ratio >= 1 then
+    return nil, "invalid ratio: " .. tostring(opts.ratio)
+  end
+  local sid = opts.session_id or rex.session_id
+  M.ensure_attached(sid)
+  return rex.call("session.resize_pane", {
+    session_id = sid,
+    direction = opts.direction or "vertical",
+    before_block_id = opts.before_block_id,
+    after_block_id = opts.after_block_id,
+    ratio = ratio,
+  })
+end
+
 function M.create_session(label, cwd, window_label, opts)
   opts = opts or {}
   local args = { label = label }

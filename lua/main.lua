@@ -17,6 +17,7 @@ local state = require("state")
 local dag = require("dag")
 local git = require("git")
 local agent = require("agent")
+local verify = require("verify")
 local rexc = require("rex_compat")
 local daemon = require("daemon")
 local handoff = require("handoff")
@@ -117,6 +118,121 @@ local function save_control(rdir, st)
   return state.save(rdir, st, { is_control = true })
 end
 
+local function is_session_alive(session_id)
+  if not session_id or session_id == "" then return false end
+  local sres = rexc.list_sessions()
+  for _, s in ipairs((sres and sres.sessions) or {}) do
+    if s.session_id == session_id then return true end
+  end
+  return false
+end
+
+local function build_recovery_discuss_cmd(rdir, st)
+  local cur_cond = (st.overrides and st.overrides.discuss)
+    or (cfg.roles.discuss and cfg.roles.discuss.profile)
+    or "claude_opus"
+  local prof = must(agent.resolve_profile(cfg, st, "discuss", nil, { profile_name = cur_cond, ignore_exhausted = true }))
+  local discuss_cwd = (st.cloned and st.clone_dir and util.file_exists(st.clone_dir)) and st.clone_dir or st.origin_repo
+  local bundle = handoff.capture_and_build_bundle(cfg, rdir, st, cur_cond, cur_cond, {})
+  local mode_note = (st.is_git ~= false)
+    and ((st.cloned and st.clone_dir)
+      and ("模式：已恢复本地工作区 `" .. st.clone_dir .. "`（分支 " .. tostring(st.branch) .. "，stage=" .. tostring(st.stage) .. "）")
+      or ("模式：原目录讨论（勿改代码；plan 审批后 clone 至 ~/aiw/" .. tostring(st.project) .. "/" .. tostring(st.work) .. "，分支 " .. tostring(st.branch) .. "）"))
+    or "模式：纯需求讨论（非 git，无 clone/代码改动）"
+  local resume_note = "工作区已重新打开并恢复现场。请先阅读现场恢复包、Spec 与 state.json，向用户简明汇报当前保留的任务进度与待拍板事项，待用户确认后再继续推进（本次属于关闭窗口后重开恢复，无需写交接确认文件）。"
+  local init_prompt = agent.compose_prompt(cfg, "discuss", table.concat({
+    mode_note,
+    "现场恢复包: " .. bundle.handoff_path,
+    "实时反馈流: " .. bundle.live_feed_path,
+    "Spec: " .. tostring(st.spec_path),
+    "Run dir: " .. rdir,
+    resume_note,
+  }, "\n"))
+  local argv = must(agent.build_interactive_cmd(prof, {
+    cwd = discuss_cwd,
+    add_dirs = { state.project_cache_dir(cfg, st.project), rdir },
+    prompt = init_prompt,
+  }))
+  local tab_label = tostring(st.work) .. " : Discuss"
+  local wrapped = agent.wrap_command(cfg, {
+    role = "discuss",
+    title = tab_label,
+    cwd = discuss_cwd,
+    interactive = true,
+  }, argv)
+  return wrapped, discuss_cwd, tab_label, tostring(st.work) .. " : discuss", bundle.handoff_path
+end
+
+-- Ensure `st.session_id` (and optionally `<work> : Discuss`) is alive, recreating the dedicated
+-- `<work> · <project>` workspace seamlessly if the user previously closed its Rex session!
+local function ensure_run_workspace_alive(rdir, st, opts)
+  opts = opts or {}
+  local alive = is_session_alive(st.session_id)
+  local interactive_ok = (opts.spawn_discuss ~= false)
+    and ((cfg.settings and cfg.settings.auto_prompt_on_complete ~= false) or opts.force_interactive == true)
+  local reopened_session = false
+  local reopened_discuss = false
+  local handoff_path = nil
+
+  if not alive then
+    local ws_label = tostring(st.work) .. " · " .. tostring(st.project)
+    local discuss_cwd = (st.cloned and st.clone_dir and util.file_exists(st.clone_dir)) and st.clone_dir or st.origin_repo
+    local tab_label = tostring(st.work) .. " : Discuss"
+    local block_label = tostring(st.work) .. " : discuss"
+    local wrapped = nil
+    if interactive_ok then
+      wrapped, discuss_cwd, tab_label, block_label, handoff_path = build_recovery_discuss_cmd(rdir, st)
+      reopened_discuss = true
+    end
+    local sess = must(rexc.create_session(ws_label, discuss_cwd, tab_label, {
+      command = wrapped,
+      keep_open = true,
+    }))
+    st.session_id = sess.session_id
+    st.discuss_window_id = sess.initial_windows and sess.initial_windows[1] and sess.initial_windows[1].window_id or nil
+    st.discuss_block_id = sess.initial_windows and sess.initial_windows[1] and sess.initial_windows[1].block_ids and sess.initial_windows[1].block_ids[1] or nil
+    if st.discuss_block_id then
+      pcall(function()
+        rexc.ensure_attached(st.session_id)
+        rex.session.set_block_label{ session_id = st.session_id, block_id = st.discuss_block_id, label = block_label }
+      end)
+    end
+    reopened_session = true
+    state.record_event(st, "workspace_reopened", "recreated closed workspace " .. ws_label .. " (" .. tostring(st.session_id) .. ")")
+    must(save_control(rdir, st))
+  elseif opts.ensure_discuss and interactive_ok then
+    local has_discuss = st.discuss_block_id and st.discuss_block_id ~= "" and rexc.block_exists(st.discuss_block_id, st.session_id)
+    if not has_discuss then
+      local wrapped, discuss_cwd, tab_label, block_label, hpath = build_recovery_discuss_cmd(rdir, st)
+      handoff_path = hpath
+      local pane = must(rexc.spawn_pane{
+        session_id = st.session_id,
+        kind = "window",
+        window_label = tab_label,
+        label = block_label,
+        focus = true,
+        command = wrapped,
+        cwd = discuss_cwd,
+        keep_open = true,
+      })
+      st.discuss_block_id = pane.block_id
+      st.discuss_window_id = pane.window_id
+      reopened_discuss = true
+      state.record_event(st, "discuss_reopened", "reopened closed Discuss pane in existing session")
+      must(save_control(rdir, st))
+    end
+  end
+
+  return {
+    session_id = st.session_id,
+    discuss_block_id = st.discuss_block_id,
+    discuss_window_id = st.discuss_window_id,
+    reopened_session = reopened_session,
+    reopened_discuss = reopened_discuss,
+    handoff_path = handoff_path,
+  }
+end
+
 local function generate_plan_headless(rdir, st, out_plan_path)
   local spec_p = st.spec_path or util.join_path(rdir, "01-spec.md")
   if not util.file_exists(spec_p) then
@@ -165,6 +281,335 @@ local function generate_plan_headless(rdir, st, out_plan_path)
   local target_path = out_plan_path or util.join_path(rdir, "02-plan.json")
   must(util.write_json(target_path, plan_obj, true))
   return target_path, plan_obj
+end
+
+-- Execute a brand-new, zero-memory `plan_review` critic pass over `01-spec.md` + `02-plan.json` + origin repo,
+-- auditing solution design, task decomposition/owns boundaries, and task `complexity` (coding model routing)
+-- BEFORE human gives final approval to clone & dispatch workers!
+local function run_plan_review_headless(rdir, st, plan_path, opts)
+  opts = opts or {}
+  local spec_p = st.spec_path or util.join_path(rdir, "01-spec.md")
+  if not util.file_exists(spec_p) then
+    error("cannot review plan: missing spec file at " .. tostring(spec_p), 0)
+  end
+  if not plan_path or not util.file_exists(plan_path) then
+    error("cannot review plan: missing plan file at " .. tostring(plan_path), 0)
+  end
+
+  local count = sync_plan_into_state(rdir, st, plan_path)
+  local pr_round = (tonumber(st.plan_review_round) or 0) + 1
+  local pr_started_ep = os.time()
+  st.plan_review_round = pr_round
+  st.stage = "plan_review"
+  st.waiting_role = nil
+  state.clear_waiting(st)
+  state.record_event(st, "plan_review_started", string.format("starting zero-memory plan & complexity review (r%d) over %d tasks", pr_round, count))
+  must(save_control(rdir, st))
+
+  local want_board = opts.open_board ~= false
+    and (cfg.settings and cfg.settings.auto_open_board ~= false)
+    and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false)
+  if want_board then
+    pcall(ensure_run_workspace_alive, rdir, st, { ensure_discuss = false })
+    pcall(board.ensure_open, cfg, repo_root, rdir, st, {})
+  end
+
+  local role_cfg = cfg.roles.plan_review or {}
+  local schema_path = role_cfg.schema and util.join_path(repo_root, role_cfg.schema)
+    or util.join_path(repo_root, "schemas", "plan_review.schema.json")
+  local timeout_sec = tonumber(role_cfg.timeout_seconds) or 1200
+  local review_cwd = (st.cloned and st.clone_dir and util.file_exists(st.clone_dir)) and st.clone_dir or st.origin_repo
+
+  local simple_prof = (st.overrides and st.overrides.code_simple) or (cfg.roles.code_simple and cfg.roles.code_simple.profile) or "codex_sol"
+  local complex_prof = (st.overrides and st.overrides.code_complex) or (cfg.roles.code_complex and cfg.roles.code_complex.profile) or "agy_neon"
+  local ps_cfg = cfg.profiles and cfg.profiles[simple_prof]
+  local pc_cfg = cfg.profiles and cfg.profiles[complex_prof]
+  local routing_note = string.format(
+    "- `complexity = \"simple\"` -> `%s` (%s/%s)\n- `complexity = \"complex\"` -> `%s` (%s/%s)",
+    simple_prof, tostring(ps_cfg and ps_cfg.tool or "-"), tostring(ps_cfg and ps_cfg.model or "-"),
+    complex_prof, tostring(pc_cfg and pc_cfg.tool or "-"), tostring(pc_cfg and pc_cfg.model or "-")
+  )
+
+  local body = string.format(
+    table.concat({
+      "Conduct an independent, zero-memory pre-dispatch review before workers are dispatched.",
+      "- Frozen Specification: `%s`",
+      "- Task Decomposition Plan: `%s`",
+      "- Repository Root (read-only): `%s`",
+      "- Current Coding Model Routing by Task Complexity:\n%s",
+      "Verify: (1) whether the technical plan accurately satisfies the spec & codebase reality, (2) whether task decomposition, `depends_on`, and `owns` (including affected `tests/` files) are sound and conflict-free, (3) whether every task's `complexity` (`simple` vs `complex`) properly matches the assigned coding model above, and (4) whether `test_points` and `accept_cmd` are tight and deterministic.",
+      "Output strict JSON matching the plan_review schema.",
+    }, "\n"),
+    spec_p,
+    plan_path,
+    tostring(review_cwd or "."),
+    routing_note
+  )
+  local full_prompt = agent.compose_prompt(cfg, "plan_review", body)
+
+  local rev_obj, last_err, used_prof = nil, nil, nil
+  local halted_on_quota = false
+  local non_quota_attempts = 0
+  local explicit_prof = opts.profile_name
+  local allow_auto_fb = (cfg.settings and cfg.settings.auto_fallback_on_quota == true)
+
+  local function format_quota_halt(p, retry_after)
+    return string.format(
+      "方案与拆解评审模型 '%s' (%s/%s%s) 额度不足已卡停%s（未自动降级模型或思考强度）；请向用户通报卡停，由用户决定切换备选模型或等待额度恢复",
+      tostring(p.name),
+      tostring(p.tool),
+      tostring(p.model),
+      p.effort and ("/" .. tostring(p.effort)) or "",
+      retry_after and ("，预计恢复: " .. tostring(retry_after)) or ""
+    )
+  end
+
+  for _ = 1, 4 do
+    local prof, perr = agent.resolve_profile(cfg, st, "plan_review", nil, { profile_name = explicit_prof })
+    explicit_prof = nil
+    if not prof then
+      last_err = perr
+      if tostring(perr):find("quota", 1, true) or tostring(perr):find("exhausted", 1, true) then
+        halted_on_quota = true
+      end
+      break
+    end
+    local q = agent.preflight_quota(cfg, prof)
+    if not q.ok and q.exhausted then
+      st.exhausted_profiles[prof.name] = { at = util.now_iso(), reason = q.reason }
+      if allow_auto_fb then
+        local fb = agent.next_fallback(cfg, st, "plan_review", prof.name)
+        if fb then
+          explicit_prof = fb
+        else
+          halted_on_quota = true
+          last_err = format_quota_halt(prof, nil)
+          break
+        end
+      else
+        halted_on_quota = true
+        last_err = format_quota_halt(prof, nil)
+        break
+      end
+    else
+      non_quota_attempts = non_quota_attempts + 1
+      local meta_path = util.join_path(rdir, "meta-plan_review.json")
+      local log_path = util.join_path(rdir, "logs", "plan_review.log")
+      local out_file = util.join_path(rdir, "out-plan_review.txt")
+      os.remove(meta_path)
+      os.remove(out_file)
+
+      local child_argv = must(agent.build_headless_cmd(cfg, prof, "plan_review", {
+        cwd = review_cwd,
+        add_dirs = { state.project_cache_dir(cfg, st.project), rdir },
+        prompt = full_prompt,
+        schema_path = schema_path,
+        output_file = out_file,
+        timeout_seconds = timeout_sec,
+        access = "read-only",
+        fresh_session = true,
+      }))
+
+      st.total_invocations = (st.total_invocations or 0) + 1
+      local exit_ok = false
+      local raw_log = ""
+
+      if is_session_alive(st.session_id) then
+        local pr_label = tostring(st.work) .. " : PR:plan_review"
+        local show_pr_tab = util.contains((cfg.settings and cfg.settings.visible_worker_phases) or {}, "plan_review")
+        local wrapped = agent.wrap_command(cfg, {
+          role = "plan_review",
+          task_id = "PR",
+          title = pr_label,
+          meta_path = meta_path,
+          log_path = log_path,
+          cwd = review_cwd,
+          timeout_seconds = timeout_sec,
+          interactive = false,
+        }, child_argv)
+        local pane, serr = rexc.spawn_pane{
+          session_id = st.session_id,
+          kind = show_pr_tab and "window" or "detached",
+          window_label = pr_label,
+          label = pr_label,
+          focus = false,
+          command = wrapped,
+          cwd = review_cwd,
+          keep_open = true,
+        }
+        if not pane then
+          last_err = "failed to spawn plan_review pane: " .. tostring(serr)
+          break
+        end
+        local step_start_ep = os.time()
+        st.active_runs["PLAN_REVIEW"] = {
+          run_key = "PLAN_REVIEW",
+          role = "plan_review",
+          phase = "plan_review",
+          round = pr_round,
+          profile_name = prof.name,
+          tool = prof.tool,
+          model = prof.model,
+          block_id = pane.block_id,
+          window_id = pane.window_id,
+          detached = pane.detached,
+          meta_path = meta_path,
+          log_path = log_path,
+          out_file = out_file,
+          started_at = util.now_iso(),
+          started_epoch = step_start_ep,
+        }
+        state.record_event(st, "dispatch", string.format("dispatched fresh zero-memory plan_review (%s/%s)", prof.tool, prof.model), { block_id = pane.block_id, round = pr_round })
+        must(save_control(rdir, st))
+        -- Resize/refresh the bottom Progress Board immediately so `PR` + `T1..Tn` + live spotlight are all visible!
+        if want_board then
+          pcall(board.ensure_open, cfg, repo_root, rdir, st, {})
+        end
+
+        local deadline = os.time() + timeout_sec + 15
+        local meta = nil
+        while os.time() <= deadline do
+          if util.file_exists(meta_path) then
+            meta = util.read_json(meta_path)
+            if meta and meta.status and meta.status ~= "running" then break end
+          elseif not rexc.block_exists(pane.block_id, st.session_id) then
+            meta = { status = "interrupted", exit_code = 130 }
+            break
+          end
+          if rex.sleep then rex.sleep(0.4) else rex.exec({ "sleep", "0.4" }) end
+        end
+        raw_log = util.read_file(log_path) or ""
+        pcall(rexc.close_block, st.session_id, pane.block_id)
+        local cur_st = state.load(rdir)
+        if cur_st then st = cur_st end
+        st.active_runs["PLAN_REVIEW"] = nil
+        exit_ok = (meta ~= nil and tonumber(meta.exit_code) == 0 and not meta.timed_out and not meta.interrupted)
+      else
+        local r, rerr = rex.exec(child_argv, { cwd = review_cwd, timeout = timeout_sec })
+        raw_log = ((r and r.stdout) or "") .. "\n" .. ((r and r.stderr) or tostring(rerr or ""))
+        util.mkdir_p(util.dirname(log_path))
+        util.atomic_write(log_path, raw_log)
+        exit_ok = (r ~= nil and r.ok == true)
+      end
+
+      local is_quota, qpat, retry_after = agent.check_quota_text(cfg, prof.tool, raw_log)
+      if not exit_ok and is_quota then
+        st.exhausted_profiles[prof.name] = {
+          at = util.now_iso(),
+          reason = "matched quota pattern: " .. tostring(qpat),
+          retry_after = retry_after,
+        }
+        if allow_auto_fb then
+          local fb = agent.next_fallback(cfg, st, "plan_review", prof.name)
+          if fb then
+            state.record_event(st, "quota_fallback", string.format("plan_review hit quota on %s; switching -> %s", prof.name, fb))
+            must(save_control(rdir, st))
+            explicit_prof = fb
+            non_quota_attempts = non_quota_attempts - 1
+          else
+            halted_on_quota = true
+            last_err = format_quota_halt(prof, retry_after)
+            break
+          end
+        else
+          halted_on_quota = true
+          last_err = format_quota_halt(prof, retry_after)
+          break
+        end
+      elseif exit_ok then
+        local parsed = agent.parse_output(prof.tool, raw_log, out_file, nil)
+        local parsed_rev, perr2 = verify.parse_plan_review(parsed.structured or (parsed.text or ""))
+        if parsed_rev then
+          rev_obj = parsed_rev
+          used_prof = prof
+          break
+        end
+        last_err = perr2
+        if non_quota_attempts >= 2 then break end
+      else
+        last_err = "plan_review failed: " .. util.trim(util.tail_text(raw_log, 600))
+        if non_quota_attempts >= 2 then break end
+      end
+    end
+  end
+
+  local pr_dur = math.max(1, os.time() - pr_started_ep)
+  st.last_plan_review_duration = pr_dur
+  st.active_runs["PLAN_REVIEW"] = nil
+  if not rev_obj then
+    st.stage = "plan"
+    st.waiting_role = "plan_review"
+    local wkind = halted_on_quota and "quota" or "error"
+    local wopts = halted_on_quota and { "fallback", "retry", "abort" } or { "retry", "abort" }
+    state.set_waiting(st, wkind, tostring(last_err or "plan_review failed"), wopts, nil)
+    handoff.append_live_feed(rdir, halted_on_quota and "plan_review_quota" or "plan_review_error", tostring(last_err or "plan_review failed"))
+    must(save_control(rdir, st))
+    if want_board then pcall(board.ensure_open, cfg, repo_root, rdir, st, {}) end
+    pcall(handoff.notify_conductor_if_needed, cfg, rdir, st)
+    error(tostring(last_err or "plan_review failed"), 0)
+  end
+  st.waiting_role = nil
+
+  local json_out = util.join_path(rdir, "02-plan-review.json")
+  local md_out = util.join_path(rdir, "02-plan-review.md")
+  must(util.write_json(json_out, rev_obj, true))
+  local md_body = verify.format_plan_review_markdown(rev_obj, cfg, st, used_prof)
+  must(util.atomic_write(md_out, md_body))
+
+  st.plan_review = {
+    verdict = rev_obj.verdict,
+    summary = rev_obj.summary,
+    profile = used_prof.name,
+    tool = used_prof.tool,
+    model = used_prof.model,
+    effort = used_prof.effort,
+    fresh_session = true,
+    round = pr_round,
+    duration_seconds = pr_dur,
+    reviewed_at = util.now_iso(),
+    findings_count = #(rev_obj.findings or {}),
+    complexity_mismatch_count = rev_obj.complexity_mismatch_count or 0,
+    json_path = json_out,
+    md_path = md_out,
+  }
+  st.stage = "plan_reviewed"
+  local gate_msg = string.format(
+    "独立评审已完成 (%s · 结论=%s · %d 条意见 · 难度异议 %d 项，报告: %s)，请结合评审与拆解方案决定是否同意开工",
+    used_prof.name,
+    rev_obj.verdict,
+    #(rev_obj.findings or {}),
+    rev_obj.complexity_mismatch_count or 0,
+    md_out
+  )
+  state.set_waiting(st, "plan_approval", gate_msg, { "approve", "abort" }, nil)
+  state.record_event(st, "plan_reviewed", gate_msg, {
+    verdict = rev_obj.verdict,
+    profile = used_prof.name,
+    findings = #(rev_obj.findings or {}),
+    complexity_mismatches = rev_obj.complexity_mismatch_count or 0,
+  })
+  handoff.append_live_feed(rdir, "plan_reviewed", gate_msg)
+  must(save_control(rdir, st))
+  if want_board then pcall(board.ensure_open, cfg, repo_root, rdir, st, {}) end
+
+  if opts.notify_conductor == true then
+    pcall(handoff.notify_conductor_if_needed, cfg, rdir, st)
+  end
+
+  return {
+    ok = true,
+    stage = st.stage,
+    verdict = rev_obj.verdict,
+    profile = used_prof.name,
+    tool = used_prof.tool,
+    model = used_prof.model,
+    fresh_session = true,
+    findings_count = #(rev_obj.findings or {}),
+    complexity_mismatch_count = rev_obj.complexity_mismatch_count or 0,
+    review_json_path = json_out,
+    review_md_path = md_out,
+    review = rev_obj,
+  }
 end
 
 local function approve_and_materialize_clone(rdir, st, opts)
@@ -234,6 +679,20 @@ local function approve_and_materialize_clone(rdir, st, opts)
       end
     end
   end
+  local cache_rev_md = (st.plan_review and st.plan_review.md_path) or util.join_path(rdir, "02-plan-review.md")
+  if cache_rev_md and util.file_exists(cache_rev_md) then
+    if util.starts_with(cache_rev_md, st.clone_dir) then
+      to_commit[#to_commit + 1] = cache_rev_md:sub(#st.clone_dir + 2)
+    else
+      local rel_rev = util.join_path(st.docs_dir or ("docs/" .. st.work), "02-plan-review.md")
+      local dst_rev = util.join_path(st.clone_dir, rel_rev)
+      local raw_rev = util.read_file(cache_rev_md)
+      if raw_rev then
+        util.atomic_write(dst_rev, raw_rev)
+        to_commit[#to_commit + 1] = rel_rev
+      end
+    end
+  end
   if #to_commit > 0 then
     git.commit_files_in_clone(st.clone_dir, to_commit, "docs: freeze spec and plan")
   end
@@ -247,6 +706,7 @@ local function approve_and_materialize_clone(rdir, st, opts)
     and (cfg.settings and cfg.settings.auto_open_board ~= false)
     and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false)
   then
+    pcall(ensure_run_workspace_alive, rdir, st, { ensure_discuss = true })
     local ok_b, bres = pcall(board.ensure_open, cfg, repo_root, rdir, st, { restart = true })
     if ok_b then board_res = bres end
   end
@@ -257,13 +717,15 @@ if cmd == "help" then
   return {
     commands = {
       "new          (repo, work, goal?, as_is?, discuss_profile?, base_branch?, reuse_discuss?)",
-      "list         ()",
+      "list         (include_done?)",
       "status       (run_dir)",
+      "reopen       (run_dir, focus?)",
       "board        (run_dir, open?, once?, interval?, block_id?)",
       "plan         (run_dir, plan_path?)",
       "load-plan    (run_dir, plan_path)",
-      "approve-plan (run_dir, approved_tasks?)",
-      "start        (run_dir, plan_path?, approved_tasks?, start_daemon?)",
+      "review-plan  (run_dir, plan_path?, profile?, notify_conductor?)",
+      "approve-plan (run_dir, approved_tasks?, skip_plan_review?)",
+      "start        (run_dir, plan_path?, approved_tasks?, start_daemon?, skip_plan_review?)",
       "ready        (run_dir)",
       "override     (run_dir, role, profile, reopen_discuss?)",
       "cr           (run_dir, reason, impacted?)",
@@ -281,7 +743,11 @@ elseif cmd == "models" then
   return { profiles = cfg.profiles, roles = cfg.roles, settings = cfg.settings }
 
 elseif cmd == "list" then
-  local runs = state.list_runs(cfg, { include_v1 = args.include_v1 == true })
+  local include_done = (args.include_done == true or args.include_done == "true" or args.all == true or args.all == "true")
+  local runs = state.list_runs(cfg, {
+    include_v1 = args.include_v1 == true,
+    active_only = not include_done,
+  })
   local out = {}
   for _, e in ipairs(runs) do
     out[#out + 1] = {
@@ -386,20 +852,32 @@ elseif cmd == "new" then
         end
       end
     end
-    -- Inherit conductor profile override from the previous run in this Discuss session unless explicitly overridden
-    if not args.discuss_profile then
-      local prev_epoch = -1
-      for _, entry in ipairs(state.list_runs(cfg)) do
-        local ost = entry.state
-        if ost and ost.session_id == session_id and (tonumber(ost.created_epoch) or 0) >= prev_epoch then
-          prev_epoch = tonumber(ost.created_epoch) or 0
-          if type(ost.overrides) == "table" and ost.overrides.discuss then
-            inherited_overrides = {}
-            for _, crole in ipairs(handoff.CONDUCTOR_ROLES) do
-              if ost.overrides[crole] then
-                inherited_overrides[crole] = ost.overrides[crole]
+    -- Inherit conductor profile override from the previous run in THIS Discuss pane unless explicitly overridden,
+    -- and retire any unstarted pure-discussion stub (`stage == "discuss"`, `cloned == false`, 0 tasks) superseded in the same Discuss pane.
+    local norm_new_rdir = util.normalize_path(rdir)
+    local prev_epoch = -1
+    for _, entry in ipairs(state.list_runs(cfg)) do
+      local ost = entry.state
+      local ordir = entry.rdir and util.normalize_path(entry.rdir) or ""
+      if ost and ordir ~= norm_new_rdir and ost.session_id == session_id then
+        local same_pane = (discuss_block_id == nil) or (ost.discuss_block_id == nil) or (ost.discuss_block_id == discuss_block_id)
+        if same_pane then
+          if not args.discuss_profile and (tonumber(ost.created_epoch) or 0) >= prev_epoch then
+            prev_epoch = tonumber(ost.created_epoch) or 0
+            if type(ost.overrides) == "table" and ost.overrides.discuss then
+              inherited_overrides = {}
+              for _, crole in ipairs(handoff.CONDUCTOR_ROLES) do
+                if ost.overrides[crole] then
+                  inherited_overrides[crole] = ost.overrides[crole]
+                end
               end
             end
+          end
+          if ost.stage == "discuss" and ost.cloned ~= true and #(ost.task_order or {}) == 0 then
+            ost.stage = "done"
+            state.clear_waiting(ost)
+            state.record_event(ost, "superseded", "discussion superseded by " .. tostring(project) .. "/" .. tostring(work))
+            pcall(save_control, entry.rdir, ost)
           end
         end
       end
@@ -559,16 +1037,35 @@ elseif cmd == "load-plan" then
   must(save_control(rdir, st))
   return { ok = true, task_count = count, task_order = st.task_order }
 
+elseif cmd == "review-plan" or cmd == "plan-review" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  local c1 = args.plan_path or util.join_path(rdir, "02-plan.json")
+  local c2 = util.join_path(rdir, "plan.json")
+  local found = util.file_exists(c1) and c1 or (util.file_exists(c2) and c2 or nil)
+  if not found then
+    found = generate_plan_headless(rdir, st, util.join_path(rdir, "02-plan.json"))
+  end
+  return run_plan_review_headless(rdir, st, found, {
+    profile_name = args.profile,
+    notify_conductor = (args.notify_conductor == true or args.notify_conductor == "true"),
+    open_board = args.open_board,
+  })
+
 elseif cmd == "approve-plan" then
   local rdir = resolve_run_dir()
   local st = must(state.load(rdir))
-  if #(st.task_order or {}) == 0 then
-    local c1 = args.plan_path or util.join_path(rdir, "02-plan.json")
-    local c2 = util.join_path(rdir, "plan.json")
-    local found = util.file_exists(c1) and c1 or (util.file_exists(c2) and c2 or nil)
-    if found then
-      sync_plan_into_state(rdir, st, found)
-    end
+  local c1 = args.plan_path or util.join_path(rdir, "02-plan.json")
+  local c2 = util.join_path(rdir, "plan.json")
+  local found = util.file_exists(c1) and c1 or (util.file_exists(c2) and c2 or nil)
+  if found and not st.cloned then
+    sync_plan_into_state(rdir, st, found)
+  end
+  if (args.require_plan_review == true or args.require_plan_review == "true")
+    and not (args.skip_plan_review == true or args.skip_plan_review == "true")
+    and type(st.plan_review) ~= "table"
+  then
+    error("plan review required before dispatch: run 'wf review-plan run_dir=" .. rdir .. "' first", 0)
   end
   local board_res = approve_and_materialize_clone(rdir, st, args)
   return {
@@ -581,17 +1078,28 @@ elseif cmd == "approve-plan" then
   }
 
 elseif cmd == "start" then
-  -- One-shot unattended launcher: auto-loads (or generates) 02-plan.json, clones repo,
-  -- commits frozen spec+plan, opens Progress Board split, and starts background wf_daemon!
+  -- Launcher after human approves the reviewed plan:
+  -- enforces `require_plan_review` by default (unless `skip_plan_review=true`), re-syncs latest `02-plan.json`,
+  -- clones repo, commits frozen spec+plan+plan_review, opens Progress Board split, and starts background wf_daemon!
   local rdir = resolve_run_dir()
   local st = must(state.load(rdir))
-  if #(st.task_order or {}) == 0 then
-    local c1 = args.plan_path or util.join_path(rdir, "02-plan.json")
-    local c2 = util.join_path(rdir, "plan.json")
-    local found = util.file_exists(c1) and c1 or (util.file_exists(c2) and c2 or nil)
-    if not found then
-      found = generate_plan_headless(rdir, st, util.join_path(rdir, "02-plan.json"))
-    end
+  local skip_rev = (args.skip_plan_review == true or args.skip_plan_review == "true")
+  if (cfg.settings and cfg.settings.require_plan_review ~= false)
+    and not skip_rev
+    and type(st.plan_review) ~= "table"
+  then
+    error(
+      "plan review required before dispatch: run 'wf review-plan run_dir=" .. rdir .. "' first, present 02-plan-review.md + 02-plan.json to the user, and wait for user's final approval before running 'wf start'",
+      0
+    )
+  end
+  local c1 = args.plan_path or util.join_path(rdir, "02-plan.json")
+  local c2 = util.join_path(rdir, "plan.json")
+  local found = util.file_exists(c1) and c1 or (util.file_exists(c2) and c2 or nil)
+  if not found and #(st.task_order or {}) == 0 then
+    found = generate_plan_headless(rdir, st, util.join_path(rdir, "02-plan.json"))
+  end
+  if found and not st.cloned then
     local cnt = sync_plan_into_state(rdir, st, found)
     state.record_event(st, "plan_loaded", string.format("loaded %d tasks from %s", cnt, found))
   end
@@ -624,7 +1132,8 @@ elseif cmd == "override" then
   if not cfg.profiles[profile] then error("unknown profile: " .. profile, 0) end
 
   local is_conductor = handoff.is_conductor_switch(role, args.single_role == true)
-  if st.conductor_paused and not args.force and (is_conductor or handoff.is_conductor_subrole(role)) then
+  local force_unlock = (args.force == true or args.force == "true")
+  if st.conductor_paused and not force_unlock and (is_conductor or handoff.is_conductor_subrole(role)) then
     error(
       string.format(
         "conductor '%s' is paused waiting for quota recovery (switching is locked to prevent incomplete handover); wait for quota reset and choose 'Resume Conductor'",
@@ -632,6 +1141,13 @@ elseif cmd == "override" then
       ),
       0
     )
+  end
+  if st.conductor_paused and force_unlock and (is_conductor or handoff.is_conductor_subrole(role)) then
+    st.conductor_paused = false
+    st.conductor_profile_locked = nil
+    if st.waiting_kind == "conductor_quota" then
+      st.waiting_kind = "paused"
+    end
   end
   local old_conductor_profile = st.overrides.discuss or (cfg.roles.discuss and cfg.roles.discuss.profile) or "default"
 
@@ -709,12 +1225,7 @@ elseif cmd == "override" then
       end
     end
 
-    -- 2. Make sure wf_daemon is alive if tasks are dispatched/running so monitoring never drops
-    if args.ensure_daemon ~= false then
-      daemon_check = handoff.ensure_daemon_alive(repo_root, rdir, st)
-    end
-
-    -- 3. Build complete handover bundle (conversation transcript + docs + active workers + task artifacts)
+    -- 2. Build complete handover bundle (conversation transcript + docs + active workers + task artifacts)
     handoff_bundle = handoff.capture_and_build_bundle(cfg, rdir, st, old_conductor_profile, profile, old_blocks)
 
     local ts_now = os.time()
@@ -820,6 +1331,10 @@ elseif cmd == "override" then
 
     st.discuss_block_id = new_discuss_block_id
     st.discuss_window_id = new_discuss_window_id
+    -- Make sure wf_daemon is alive on the LIVE `st.session_id` if tasks are actively running and not frozen/paused
+    if args.ensure_daemon ~= false and not st.freeze_dispatch and not st.conductor_paused then
+      daemon_check = handoff.ensure_daemon_alive(repo_root, rdir, st)
+    end
     if new_discuss_block_id
       and args.open_board ~= false
       and (board.find_live_board_block(rdir, st) ~= nil or (
@@ -910,6 +1425,9 @@ elseif cmd == "resolve" then
   local rdir = resolve_run_dir()
   local st = must(state.load(rdir))
   local action = must(args.action, "missing action")
+  if action ~= "abort" and action ~= "pause_conductor" then
+    ensure_run_workspace_alive(rdir, st, { ensure_discuss = (action == "escalate") })
+  end
   local task_id = args.task_id
   if not task_id then
     for _, tid in ipairs(st.task_order or {}) do
@@ -926,28 +1444,59 @@ elseif cmd == "resolve" then
     end
     local prof = must(args.profile, "missing replacement profile")
     if not cfg.profiles[prof] then error("unknown profile: " .. prof, 0) end
+    st.exhausted_profiles[prof] = nil
     if task_id and st.tasks[task_id] then
       local t = st.tasks[task_id]
-      t.override = prof
-      t.status = "pending"
-      state.clear_waiting(st, task_id)
-      state.record_event(st, "fallback", task_id .. " switched to " .. prof)
+      if t.waiting_phase == "review" or t.waiting_role == "review" then
+        st.overrides.review = prof
+        t.waiting_phase = nil
+        t.waiting_role = nil
+        t.status = "verifying"
+        state.clear_waiting(st, task_id)
+        state.record_event(st, "fallback", task_id .. " review switched to " .. prof)
+      else
+        t.override = prof
+        t.waiting_phase = nil
+        t.waiting_role = nil
+        t.status = "pending"
+        state.clear_waiting(st, task_id)
+        state.record_event(st, "fallback", task_id .. " switched to " .. prof)
+      end
     else
-      st.exhausted_profiles = {}
+      if st.waiting_role == "plan_review" or st.stage == "plan" or st.stage == "plan_review" then
+        st.overrides.plan_review = prof
+        st.waiting_role = nil
+        state.record_event(st, "fallback", "plan_review switched to " .. prof)
+      end
       state.clear_waiting(st)
     end
     must(save_control(rdir, st))
+    if st.cloned and (args.ensure_daemon == true or (args.ensure_daemon ~= false and cfg.settings and cfg.settings.auto_prompt_on_complete ~= false and not st.freeze_dispatch and not st.conductor_paused)) then
+      pcall(handoff.ensure_daemon_alive, repo_root, rdir, st)
+    end
     return { ok = true, action = action, task_id = task_id, profile = prof }
 
   elseif action == "retry" then
+    st.exhausted_profiles = {}
     if task_id and st.tasks[task_id] then
       local t = st.tasks[task_id]
-      t.status = "pending"
-      t.error_signatures = {}
-      t.round = math.max(0, (t.round or 1) - 1)
-      state.clear_waiting(st, task_id)
-      state.record_event(st, "retry", "requeued " .. task_id)
+      if t.waiting_phase == "review" or t.waiting_role == "review" then
+        t.waiting_phase = nil
+        t.waiting_role = nil
+        t.status = "verifying"
+        state.clear_waiting(st, task_id)
+        state.record_event(st, "retry", "retrying review for " .. task_id)
+      else
+        t.waiting_phase = nil
+        t.waiting_role = nil
+        t.status = "pending"
+        t.error_signatures = {}
+        t.round = math.max(0, (t.round or 1) - 1)
+        state.clear_waiting(st, task_id)
+        state.record_event(st, "retry", "requeued " .. task_id)
+      end
     else
+      st.waiting_role = nil
       if st.stage == "summary" and not st.summary_path then
         st.stage = "working"
       end
@@ -955,6 +1504,9 @@ elseif cmd == "resolve" then
       state.record_event(st, "retry", "retrying run-level step")
     end
     must(save_control(rdir, st))
+    if st.cloned and (args.ensure_daemon == true or (args.ensure_daemon ~= false and cfg.settings and cfg.settings.auto_prompt_on_complete ~= false and not st.freeze_dispatch and not st.conductor_paused)) then
+      pcall(handoff.ensure_daemon_alive, repo_root, rdir, st)
+    end
     return { ok = true, action = action, task_id = task_id }
 
   elseif action == "escalate" then
@@ -1054,6 +1606,11 @@ elseif cmd == "resolve" then
         t.error_signatures = {}
         state.clear_waiting(st, tid)
         requeued[#requeued + 1] = tid
+      elseif t and t.status == "waiting" and t.waiting_kind == "paused" then
+        t.round = math.max(0, (tonumber(t.round) or 1) - 1)
+        t.status = "pending"
+        state.clear_waiting(st, tid)
+        requeued[#requeued + 1] = tid
       end
     end
     st.freeze_dispatch = false
@@ -1061,7 +1618,18 @@ elseif cmd == "resolve" then
     state.clear_waiting(st)
     state.record_event(st, "unfreeze", "dispatch resumed" .. (#requeued > 0 and (" (requeued " .. table.concat(requeued, ",") .. ")") or ""))
     must(save_control(rdir, st))
+    if args.ensure_daemon == true or (args.ensure_daemon ~= false and cfg.settings and cfg.settings.auto_prompt_on_complete ~= false) then
+      pcall(handoff.ensure_daemon_alive, repo_root, rdir, st)
+    end
     return { ok = true, freeze_dispatch = false, requeued = requeued }
+
+  elseif action == "pause" then
+    st.freeze_dispatch = true
+    st.freeze_reason = args.reason or "paused by human"
+    state.set_waiting(st, "paused", st.freeze_reason, { "unfreeze", "abort" }, nil)
+    handoff.append_live_feed(rdir, "paused", st.freeze_reason)
+    must(save_control(rdir, st))
+    return { ok = true, paused = true, freeze_dispatch = true, reason = st.freeze_reason }
 
   elseif action == "pause_conductor" then
     local cprof = st.overrides.discuss or (cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
@@ -1139,12 +1707,28 @@ elseif cmd == "cleanup" then
   if not args.force and st.stage ~= "done" and st.stage ~= "aborted" then
     error("cannot cleanup run in stage '" .. tostring(st.stage) .. "' (only done/aborted allowed; pass force=true to override)", 0)
   end
-  -- Refuse if daemon lock is held by an alive process
+  -- Refuse if daemon lock is held by an alive process (for done/aborted runs, let an idling daemon exit cleanly first)
   local lp = state.lock_path(rdir)
   if util.file_exists(lp) then
     local lock = util.read_json(lp)
-    if lock and lock.pid and util.is_pid_alive(lock.pid) then
-      error("cannot cleanup while daemon is still running (pid " .. tostring(lock.pid) .. ")", 0)
+    local dpid = lock and tonumber(lock.pid)
+    if dpid and util.is_pid_alive(dpid) then
+      if (st.stage == "done" or st.stage == "aborted") and not st.pending_completion_notify then
+        for _ = 1, 12 do
+          if not util.is_pid_alive(dpid) then break end
+          if rex.sleep then rex.sleep(0.2) else rex.exec({ "sleep", "0.2" }) end
+        end
+        if util.is_pid_alive(dpid) then
+          rex.exec({ "kill", "-TERM", tostring(math.floor(dpid)) })
+          if rex.sleep then rex.sleep(0.2) else rex.exec({ "sleep", "0.2" }) end
+        end
+        if not util.is_pid_alive(dpid) then
+          state.release_lock(rdir)
+        end
+      end
+      if util.is_pid_alive(dpid) then
+        error("cannot cleanup while daemon is still running (pid " .. tostring(dpid) .. ")", 0)
+      end
     end
   end
 
@@ -1372,16 +1956,71 @@ elseif cmd == "stream-view" then
   stream_view.run_stdin_filter(args.cwd)
   return nil
 
+elseif cmd == "reopen" then
+  local rdir = resolve_run_dir()
+  local st = must(state.load(rdir))
+  local ws_res = ensure_run_workspace_alive(rdir, st, {
+    ensure_discuss = (args.ensure_discuss ~= false),
+    spawn_discuss = args.spawn_discuss,
+  })
+  local board_res = nil
+  if args.open_board ~= false then
+    local ok_b, bres = pcall(board.ensure_open, cfg, repo_root, rdir, st, {
+      restart = ws_res.reopened_session or ws_res.reopened_discuss,
+    })
+    if ok_b then board_res = bres end
+  end
+  local daemon_res = nil
+  if args.ensure_daemon ~= false
+    and st.is_git ~= false
+    and st.cloned == true
+    and (st.stage == "dispatch" or st.stage == "working" or st.stage == "verify")
+    and not st.waiting_human
+    and not st.freeze_dispatch
+    and not st.conductor_paused
+  then
+    daemon_res = handoff.ensure_daemon_alive(repo_root, rdir, st)
+  end
+  local focus_res = nil
+  if (args.focus == true or args.focus == "true") and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false) then
+    focus_res = rexc.focus_session_on_clients(st.session_id, st.discuss_window_id)
+  end
+  return {
+    ok = true,
+    run_id = st.run_id,
+    stage = st.stage,
+    session_id = st.session_id,
+    discuss_block_id = st.discuss_block_id,
+    discuss_window_id = st.discuss_window_id,
+    reopened_session = ws_res.reopened_session,
+    reopened_discuss = ws_res.reopened_discuss,
+    handoff_path = ws_res.handoff_path,
+    board_block_id = board_res and board_res.block_id or nil,
+    daemon = daemon_res,
+    focus = focus_res,
+    formatted = state.format_status(st),
+  }
+
 elseif cmd == "board" then
   local rdir = resolve_run_dir()
   if args.open == true or args.open == "true" then
     local st = must(state.load(rdir))
-    return must(board.ensure_open(cfg, repo_root, rdir, st, {
+    local ws_res = ensure_run_workspace_alive(rdir, st, {
+      ensure_discuss = (args.ensure_discuss ~= false),
+      spawn_discuss = args.spawn_discuss,
+    })
+    local bres = must(board.ensure_open(cfg, repo_root, rdir, st, {
       interval = args.interval,
       focus = args.focus == true or args.focus == "true",
       relocate = args.relocate == true or args.relocate == "true",
-      restart = args.restart == true or args.restart == "true",
+      restart = (args.restart == true or args.restart == "true") or ws_res.reopened_session,
     }))
+    if (args.focus == true or args.focus == "true") and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false) then
+      bres.focus = rexc.focus_session_on_clients(st.session_id, st.discuss_window_id)
+    end
+    bres.session_id = st.session_id
+    bres.reopened_session = ws_res.reopened_session
+    return bres
   elseif args.once == true or args.once == "true" then
     local st = must(state.load(rdir))
     local lines = board.render_run_box(cfg, rdir, st, {

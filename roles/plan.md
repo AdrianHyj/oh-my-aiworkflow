@@ -10,5 +10,5 @@
 5. **可执行的验收契约**：
    - `test_points` 逐条列出可核实的测试要点（正常路径 + 边界/异常）。
    - `accept_cmd` 必须是确定性、非交互、快速退出的真实检查命令（**禁止**用 `true` 等空命令敷衍）。
-6. **复杂度与模型路由**：`complexity` 填 `simple` 或 `complex`，在 `complexity_reason` 写明理由（默认路由给 `code_simple` 或 `code_complex`）。
-7. **严格遵守 JSON Schema**：**所有字段都必须出现**（`complexity_reason` 和 `profile` 不指定时填 `null`），不要输出多余解释文字。
+6. **复杂度与默认异构模型路由**：`complexity` 填 `simple` 或 `complex`，在 `complexity_reason` 写明理由（交由 `config/models.toml` 自动路由给 `code_simple` 或 `code_complex` 并保持写码与审查模型异构分离）。除非用户在**本轮需求**中明确点名指定某个任务的模型，否则 `profile` **必须一律填 `null`**，严禁自行指定或延续历史需求的临时模型切换。
+7. **严格遵守 JSON Schema**：**所有字段都必须出现**（`complexity_reason` 不用时填 `null`，`profile` 默认填 `null`），不要输出多余解释文字。

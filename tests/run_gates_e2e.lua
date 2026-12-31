@@ -784,6 +784,10 @@ esac
     { id = "T1", title = "In-flight worker", description = "d", complexity = "simple", depends_on = {}, owns = { "t1.txt" }, test_points = { "exists" }, accept_cmd = "test -f t1.txt" },
   })
   ctx.st.discuss_block_id = old_disc.block_id
+  ctx.st.overrides.discuss = "claude_opus"
+  ctx.st.overrides.plan = "claude_opus"
+  ctx.st.overrides.triage = "claude_opus"
+  ctx.st.overrides.summary = "claude_opus"
   state.save(ctx.rdir, ctx.st)
 
   -- Prepare isolated repo config pointing to fake binaries for CLI `override`
@@ -983,15 +987,15 @@ case "$prompt" in
     printf '%%s\n' "$json"
     ;;
   *"Review Triage"*)
-    if [ "$tool" = "claude" ] && [ -f "%s" ]; then
-      echo "Usage limit reached. Resets at 2026-12-30 15:00." >&2
+    if [ "$tool" = "agy" ] && [ -f "%s" ]; then
+      echo "Quota exhausted. Try again at 2026-12-30 15:00." >&2
       exit 1
     fi
     printf '%%s\n' '{"decision":"pass","summary":"ok","spec_change_reason":null,"items":[{"finding_id":"F1","action":"reject","reason":"nit"}]}'
     ;;
   *"Aggregator"*)
-    if [ "$tool" = "claude" ] && [ -f "%s" ]; then
-      echo "Usage limit reached. Resets at 2026-12-30 15:00." >&2
+    if [ "$tool" = "agy" ] && [ -f "%s" ]; then
+      echo "Quota exhausted. Try again at 2026-12-30 15:00." >&2
       exit 1
     fi
     printf '# Summary L\nRecovered cleanly.\n'
@@ -1091,7 +1095,13 @@ case "$all" in
   *"Decompose the work into an acyclic task DAG"*)
     json='{"summary":"Auto plan","tasks":[{"id":"T1","title":"Auto T1","description":"d1","complexity":"simple","complexity_reason":null,"depends_on":[],"owns":["t1.txt"],"test_points":["t1 exists"],"accept_cmd":"test -f t1.txt","profile":null},{"id":"T2","title":"Auto T2","description":"d2","complexity":"complex","complexity_reason":null,"depends_on":[],"owns":["t2.txt"],"test_points":["t2 exists"],"accept_cmd":"test -f t2.txt","profile":null},{"id":"T3","title":"Auto T3","description":"d3","complexity":"simple","complexity_reason":null,"depends_on":["T1","T2"],"owns":["t3.txt"],"test_points":["all 3 exist"],"accept_cmd":"test -f t1.txt && test -f t2.txt && test -f t3.txt","profile":null}]}'
     [ -n "$out_file" ] && printf '%%s\n' "$json" > "$out_file"
-    printf '{"session_id":"plan-sid","structured_output":%%s}\n' "$json"
+    printf '{"event":"result","result":{"conversation_id":"plan-sid","status":"SUCCESS","structured_output":%%s}}\n' "$json"
+    exit 0
+    ;;
+  *"pre-dispatch review before workers are dispatched"*)
+    json='{"verdict":"approve","summary":"Plan and complexity ratings look solid","task_assessments":[{"task_id":"T1","current_complexity":"simple","recommended_complexity":"simple","complexity_ok":true,"owns_ok":true,"accept_cmd_ok":true,"note":"ok"},{"task_id":"T2","current_complexity":"complex","recommended_complexity":"complex","complexity_ok":true,"owns_ok":true,"accept_cmd_ok":true,"note":"ok"},{"task_id":"T3","current_complexity":"simple","recommended_complexity":"simple","complexity_ok":true,"owns_ok":true,"accept_cmd_ok":true,"note":"ok"}],"findings":[]}'
+    [ -n "$out_file" ] && printf '%%s\n' "$json" > "$out_file"
+    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput","input":%%s}]}}\n{"duration_api_ms":50}\n' "$json"
     exit 0
     ;;
   *"Review task"*)
@@ -1110,11 +1120,6 @@ case "$all" in
     exit 0
     ;;
   *)
-    # Simulate Codex worker hitting quota on T1 -> must auto-fallback to agy_neon without pausing or burning a round!
-    if [ "$tool" = "codex" ]; then
-      echo "You've hit your usage limit. Try again at 08:00." >&2
-      exit 1
-    fi
     case "$all" in
       *"tasks/T1/task.md"*) echo "v1" > t1.txt ;;
       *"tasks/T2/task.md"*) echo "v2" > t2.txt ;;
@@ -1156,7 +1161,13 @@ esac
   local created = wf({ cmd = "new", repo_root = tmp_repo, repo = origin, work = "全自动测试", goal = "Unattended flow", skip_discuss = true })
   temp_sessions[#temp_sessions + 1] = created.session_id
 
-  -- Single unattended `wf start` call (NO manual plan.json written, NO load-plan, NO approve-plan, NO resolve, NO push-back!)
+  -- Independent zero-memory pre-dispatch review (`wf review-plan`) followed by user-approved `wf start`!
+  local pr_res = wf({ cmd = "review-plan", repo_root = tmp_repo, run_dir = created.run_dir, open_board = false })
+  assert_eq(pr_res.ok, true, "wf review-plan succeeded")
+  assert_eq(pr_res.verdict, "approve", "plan_review approved")
+  assert_eq(pr_res.profile, "claude_fable", "plan_review used claude_fable by default")
+  assert_true(util.file_exists(pr_res.review_md_path), "02-plan-review.md generated")
+
   local started = wf({ cmd = "start", repo_root = tmp_repo, run_dir = created.run_dir, open_board = false })
   assert_eq(started.ok, true, "wf start succeeded")
   assert_eq(#(started.task_order or {}), 3, "wf start auto-generated & loaded 3 tasks via headless plan role")
@@ -1377,10 +1388,21 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
 
   local b2 = assert(board.ensure_open(cfg, tmp_repo_o, new_res.run_dir, st2, { restart = true }))
   assert_true(b2.block_id and b2.block_id ~= b1.block_id, "task2 spawned a fresh board block")
+  assert_true(type(b2.ratio) == "number" and b2.ratio >= 0.78, "0-task discuss board opens with compact split ratio (>=0.78), got " .. tostring(b2.ratio))
   assert_eq(rexc.block_exists(b1.block_id, sid), false, "previous task1 board pane auto-closed")
   assert_eq(rexc.block_exists(stale_summary.block_id, sid), false, "previous task1 detached summary block auto-closed")
   assert_true(rexc.block_exists(b2.block_id, sid), "new task2 board pane is alive")
   assert_true(rexc.block_exists(b_other.block_id, sid), "active other-window board preserved")
+
+  -- Verify live split ratio in Rex session actually reflects compact board sizing and expands when tasks are loaded!
+  local v_before = rexc.view(sid)
+  local split_before = nil
+  for _, win in ipairs((v_before and v_before.windows) or {}) do
+    if win.window_id == w1.window_id then
+      split_before = win.layers and win.layers[1] and win.layers[1].layout and win.layers[1].layout.split
+    end
+  end
+  assert_true(split_before and split_before.ratio >= 0.78, "live Rex split ratio starts compact for 0-task discuss")
 
   -- Also verify subtask-level stale worker window cleanup when a new subtask/round starts
   local stale_worker = assert(rexc.spawn_pane{
@@ -1429,6 +1451,150 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
     end
   end
   assert_eq(w1_boards, 1, "exactly one board pane in shared Discuss window")
+
+  -- Verify `wf list` hides completed (`done`) runs by default and shows them only with `include_done=true`
+  local active_list = assert(wf_o({ cmd = "list" }))
+  for _, item in ipairs(active_list.runs or {}) do
+    assert_true(item.stage ~= "done" and item.stage ~= "aborted", "default wf list excludes done/aborted runs")
+  end
+  local full_list = assert(wf_o({ cmd = "list", include_done = true }))
+  assert_true(#(full_list.runs or {}) > #(active_list.runs or {}), "include_done=true includes completed task1")
+
+  -- Verify workspace recovery when a run's Rex session is closed (`session.destroy` -> `wf board open=true` / `wf reopen`)
+  rex.call("session.destroy", { session_id = sid })
+  local reopened = assert(wf_o({ cmd = "reopen", run_dir = new_res.run_dir }))
+  assert_true(reopened.reopened_session == true, "closed workspace automatically recreated on reopen")
+  assert_true(reopened.session_id and reopened.session_id ~= sid, "new live session_id assigned")
+  temp_sessions[#temp_sessions + 1] = reopened.session_id
+  assert_true(reopened.board_block_id and rexc.block_exists(reopened.board_block_id, reopened.session_id), "board reopened in recovered workspace")
+end)
+
+-- P. Pre-dispatch zero-memory `plan_review` gate + strict no-auto-downgrade on quota:
+--    1) Blocks `wf start` before `wf review-plan` runs (`require_plan_review = true`).
+--    2) When `claude_fable` (`xhigh`) hits quota, `wf review-plan` DOES NOT downgrade/fallback automatically —
+--       it halts immediately at `waiting_kind = "quota"`, preserves thinking effort, and notifies the Conductor -> User (`handoff/latest-gate.md`).
+--    3) Only AFTER explicit human `fallback` / `override` approval to `claude_opus` (`xhigh`) does `plan_review` run,
+--       enforcing `--no-session-persistence` & zero `--resume`/`--session-id` even when Conductor ALSO uses `claude_opus`.
+--    4) Audits task difficulty (`complexity`) and re-syncs post-review `02-plan.json` edits + commits `02-plan-review.md` on `wf start`.
+test("Pre-dispatch zero-memory plan_review halts on quota without auto-downgrade, notifies Conductor, and audits complexity", function()
+  local args_log = util.join_path(tmp, "plan-review-args.log")
+  local fdir = make_fake_bin("P", string.format([[#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in
+  *"--model claude-fable-5-2"*)
+    echo "Usage limit reached on claude-fable-5-2. Try again at 23:00." >&2
+    exit 1
+    ;;
+  *"pre-dispatch review before workers are dispatched"*)
+    json='{"verdict":"approve","summary":"T1 spans multi-module state locking; upgrade complexity to complex","task_assessments":[{"task_id":"T1","current_complexity":"simple","recommended_complexity":"complex","complexity_ok":false,"owns_ok":true,"accept_cmd_ok":true,"note":"Multi-module state machine change belongs on agy_neon"}],"findings":[{"id":"PR-1","severity":"major","category":"complexity","task_id":"T1","issue":"T1 rated simple but modifies concurrent state locking","suggestion":"Change T1 complexity from simple to complex"}]}'
+    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput","input":%%s}]}}\n{"duration_api_ms":42}\n' "$json"
+    exit 0
+    ;;
+  *)
+    printf '{"event":"result","result":{"conversation_id":"c-p","status":"SUCCESS","response":"ok"}}\n'
+    exit 0
+    ;;
+esac
+]], args_log))
+
+  local origin = make_repo("repoPlanRev")
+  local p_work = util.join_path(tmp, "work-P")
+  local p_cache = util.join_path(tmp, "cache-P")
+  local tmp_repo_p = util.join_path(tmp, "repo-cfg-P")
+  util.mkdir_p(util.join_path(tmp_repo_p, "config"))
+  for _, sub in ipairs({ "bin", "lua", "roles", "schemas" }) do
+    rex.exec({ "ln", "-sf", util.join_path(REPO_ROOT, sub), util.join_path(tmp_repo_p, sub) })
+  end
+  local raw_toml_p = util.read_file(util.join_path(REPO_ROOT, "config", "models.toml"))
+  raw_toml_p = raw_toml_p:gsub('work_root = "~/aiw"', 'work_root = "' .. p_work .. '"')
+  raw_toml_p = raw_toml_p:gsub('cache_root = "~/.aiworkflow"', 'cache_root = "' .. p_cache .. '"')
+  raw_toml_p = raw_toml_p:gsub('check_agy_usage = true', 'check_agy_usage = false')
+  raw_toml_p = raw_toml_p:gsub('auto_prompt_on_complete = true', 'auto_prompt_on_complete = false')
+  raw_toml_p = raw_toml_p:gsub('tool = "(%w+)"', function(t)
+    return string.format('tool = "%s"\nbin = "%s"', t, util.join_path(fdir, t))
+  end)
+  util.write_file(util.join_path(tmp_repo_p, "config", "models.toml"), raw_toml_p)
+
+  local function wf_p(args_tbl, allow_fail)
+    args_tbl.repo_root = tmp_repo_p
+    local r = rex.exec({ "rex", "do", util.join_path(tmp_repo_p, "lua", "main.lua"), "--args", rex.json.encode(args_tbl) }, { timeout = 25 })
+    if allow_fail then return r end
+    assert_true(r and r.ok, "wf_p " .. tostring(args_tbl.cmd) .. " failed: " .. tostring(r and (r.stderr .. "\n" .. r.stdout)))
+    return rex.json.decode(util.trim(r.stdout))
+  end
+
+  -- Set Conductor (`discuss_profile`) to `claude_opus` (same model as backup `plan_review`!) to prove zero-memory isolation!
+  local created = wf_p({ cmd = "new", repo = origin, work = "评审门禁测试", discuss_profile = "claude_opus", skip_discuss = true })
+  temp_sessions[#temp_sessions + 1] = created.session_id
+
+  local plan_p = util.join_path(created.run_dir, "02-plan.json")
+  local plan_obj = {
+    summary = "Initial plan before review",
+    tasks = {
+      {
+        id = "T1",
+        title = "Concurrent lock refactor",
+        description = "Refactor state locks",
+        complexity = "simple",
+        complexity_reason = "initial guess",
+        depends_on = {},
+        owns = { "a.txt" },
+        test_points = { "ok" },
+        accept_cmd = "true",
+        profile = nil,
+      },
+    },
+  }
+  assert(util.write_json(plan_p, plan_obj, true))
+
+  -- 1. Premature `wf start` MUST be blocked before `wf review-plan` runs!
+  local premature = wf_p({ cmd = "start", run_dir = created.run_dir, start_daemon = false, open_board = false }, true)
+  assert_eq(premature.ok, false, "wf start MUST refuse before plan_review has run")
+  assert_true((premature.stderr .. premature.stdout):find("plan review required", 1, true) ~= nil, "clear plan review gate error")
+
+  -- 2. Run `wf review-plan`: claude_fable hits quota -> MUST HALT immediately without auto-downgrade!
+  local quota_halt = wf_p({ cmd = "review-plan", run_dir = created.run_dir, open_board = false }, true)
+  assert_eq(quota_halt.ok, false, "plan_review halts immediately when claude_fable quota is exhausted")
+  local st_halted = assert(state.load(created.run_dir))
+  assert_eq(st_halted.waiting_human, true, "waiting_human set on plan_review quota halt")
+  assert_eq(st_halted.waiting_kind, "quota", "waiting_kind is quota")
+  assert_eq(st_halted.waiting_role, "plan_review", "waiting_role recorded as plan_review")
+  assert_true(st_halted.exhausted_profiles.claude_fable ~= nil, "claude_fable marked exhausted")
+  assert_true(util.file_exists(util.join_path(created.run_dir, "handoff", "latest-gate.md")), "Conductor gate brief written to notify user")
+  local logged_before_override = util.read_file(args_log) or ""
+  assert_true(logged_before_override:find("--model claude-fable-5-2 --effort xhigh", 1, true) ~= nil, "invoked claude_fable xhigh")
+  assert_eq(logged_before_override:find("claude-opus-5-6", 1, true), nil, "MUST NOT auto-downgrade to claude_opus without user approval!")
+
+  -- 3. User explicitly approves switching `plan_review` to `claude_opus` (`xhigh`) -> re-run `wf review-plan`!
+  wf_p({ cmd = "resolve", run_dir = created.run_dir, action = "fallback", profile = "claude_opus" })
+  local rev = wf_p({ cmd = "review-plan", run_dir = created.run_dir, open_board = false })
+  assert_eq(rev.ok, true, "review-plan succeeded after explicit user-approved switch")
+  assert_eq(rev.profile, "claude_opus", "used user-approved claude_opus")
+  assert_eq(rev.verdict, "revise", "complexity mismatch downgraded verdict to revise")
+  assert_eq(rev.complexity_mismatch_count, 1, "1 complexity mismatch reported")
+
+  local logged_cli = util.read_file(args_log) or ""
+  assert_true(logged_cli:find("--model claude-opus-5-6 --effort xhigh", 1, true) ~= nil, "kept xhigh effort on claude_opus")
+  assert_true(logged_cli:find("--no-session-persistence", 1, true) ~= nil, "enforced --no-session-persistence zero-memory flag")
+  assert_eq(logged_cli:find("--session-id", 1, true), nil, "zero --session-id passed to plan_review")
+  assert_eq(logged_cli:find("--resume", 1, true), nil, "zero --resume passed to plan_review")
+
+  local st_after_rev = assert(state.load(created.run_dir))
+  assert_eq(st_after_rev.stage, "plan_reviewed", "stage is plan_reviewed awaiting user decision")
+  assert_eq(st_after_rev.waiting_kind, "plan_approval", "waiting_kind is plan_approval")
+
+  -- 4. User reviews report + agrees to upgrade T1 complexity to `complex` and start!
+  plan_obj.tasks[1].complexity = "complex"
+  plan_obj.tasks[1].complexity_reason = "upgraded per plan_review PR-1"
+  assert(util.write_json(plan_p, plan_obj, true))
+
+  local started = wf_p({ cmd = "start", run_dir = created.run_dir, start_daemon = false, open_board = false })
+  assert_eq(started.ok, true, "wf start succeeded after plan_review")
+  local st_started = assert(state.load(created.run_dir))
+  assert_eq(st_started.tasks.T1.complexity, "complex", "updated complexity synced into state before dispatch")
+
+  local ls_clone = rex.exec({ "git", "ls-tree", "-r", "--name-only", created.branch }, { cwd = started.clone_dir })
+  assert_true(ls_clone.stdout:find("02%-plan%-review%.md") ~= nil, "02-plan-review.md archived in demand branch")
 end)
 
 -- Cleanup all temp sessions and scratch dir

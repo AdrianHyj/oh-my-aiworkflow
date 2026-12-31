@@ -162,7 +162,29 @@ local function spawn_wrapped_run(ctx, opts)
   local task = opts.task_id and st.tasks[opts.task_id] or nil
   local prof, perr = agent.resolve_profile(cfg, st, opts.role, task, { profile_name = opts.profile_name })
   if not prof then
-    state.set_waiting(st, "quota", perr, { "fallback", "skip", "abort" }, opts.task_id)
+    if handoff.is_conductor_subrole(opts.role) and not (cfg.settings and cfg.settings.auto_fallback_conductor_quota == true) then
+      local cprof = (st.overrides and st.overrides[opts.role]) or (cfg.roles[opts.role] and cfg.roles[opts.role].profile) or "conductor"
+      st.conductor_paused = true
+      st.conductor_profile_locked = cprof
+      st.freeze_dispatch = true
+      st.freeze_reason = tostring(perr)
+      if task then
+        task.status = "awaiting_conductor"
+        task.awaiting_step = opts.phase or opts.role
+        task.awaiting_round = opts.round or 1
+        task.awaiting_prompt = opts.prompt
+      end
+      state.set_waiting(st, "conductor_quota", st.freeze_reason, { "resume_conductor", "abort" }, nil)
+      handoff.append_live_feed(rdir, "conductor_quota", st.freeze_reason)
+      state.save(rdir, st)
+      return nil, perr
+    end
+    if task then
+      task.status = "waiting"
+      task.waiting_phase = opts.phase or opts.role
+      task.waiting_role = opts.role
+    end
+    state.set_waiting(st, "quota", perr, { "fallback", "retry", "skip", "abort" }, opts.task_id)
     state.save(rdir, st)
     return nil, perr
   end
@@ -187,15 +209,19 @@ local function spawn_wrapped_run(ctx, opts)
       state.save(rdir, st)
       return nil, q.reason
     end
-    if cfg.settings and cfg.settings.auto_fallback_on_quota ~= false then
+    if cfg.settings and cfg.settings.auto_fallback_on_quota == true then
       local fb = agent.next_fallback(cfg, st, opts.role, prof.name)
       if fb then
         prof = agent.resolve_profile(cfg, st, opts.role, task, { profile_name = fb })
       end
     end
     if not prof or st.exhausted_profiles[prof.name] then
-      if task then task.status = "waiting" end
-      state.set_waiting(st, "quota", q.reason, { "fallback", "skip", "abort" }, opts.task_id)
+      if task then
+        task.status = "waiting"
+        task.waiting_phase = opts.phase or opts.role
+        task.waiting_role = opts.role
+      end
+      state.set_waiting(st, "quota", q.reason, { "fallback", "retry", "skip", "abort" }, opts.task_id)
       state.save(rdir, st)
       return nil, q.reason
     end
@@ -339,8 +365,8 @@ local function dispatch_code(ctx, task_id, extra_context, override_role, dispatc
   local wt_dir = worktree_dir(st, slot)
   local task_branch = st.branch .. "-" .. task_id
 
-  if (round > 1 or dispatch_opts.no_round_increment) and task.worktree_dir and util.file_exists(util.join_path(task.worktree_dir, ".git")) then
-    -- Rework / conflict / quota-fallback round: KEEP existing dirty worktree and uncommitted work as-is!
+  if task.worktree_dir and util.file_exists(util.join_path(task.worktree_dir, ".git")) then
+    -- Existing assigned worktree (rework / conflict / retry / resume / quota-fallback): KEEP dirty worktree and uncommitted work as-is!
     wt_dir = task.worktree_dir
     task_branch = task.task_branch or task_branch
   else
@@ -947,13 +973,24 @@ local function handle_run_finished(ctx, run_key, meta)
         end
       end
 
-      -- 3) All fallbacks exhausted (or auto_fallback_on_quota disabled): preserve worktree & wait
+      -- 3) Default strict policy (`auto_fallback_on_quota = false`) or all fallbacks exhausted:
+      --    halt immediately without downgrading model or thinking effort, preserve worktree, and notify Conductor -> User!
       if run_rec.task_id and st.tasks[run_rec.task_id] then
-        st.tasks[run_rec.task_id].status = "waiting"
+        local wt_task = st.tasks[run_rec.task_id]
+        wt_task.status = "waiting"
+        wt_task.waiting_phase = run_rec.phase
+        wt_task.waiting_role = run_rec.role
       end
+      local prof_cfg = cfg.profiles and cfg.profiles[run_rec.profile_name]
+      local effort_tag = (prof_cfg and prof_cfg.effort) and ("/" .. tostring(prof_cfg.effort)) or ""
       local wmsg = string.format(
-        "Worker '%s' (%s) exhausted quota on %s%s; worktree preserved at %s",
-        run_rec.profile_name, run_rec.tool, tostring(run_rec.task_id or run_rec.role),
+        "Role '%s' model '%s' (%s/%s%s) exhausted quota on %s%s — halted without automatic downgrade; worktree preserved at %s",
+        tostring(run_rec.role),
+        tostring(run_rec.profile_name),
+        tostring(run_rec.tool),
+        tostring(run_rec.model),
+        effort_tag,
+        tostring(run_rec.task_id or run_rec.role),
         retry_after and (" (retry at " .. retry_after .. ")") or "",
         tostring(run_rec.cwd or "-")
       )
@@ -962,7 +999,7 @@ local function handle_run_finished(ctx, run_key, meta)
         st,
         "quota",
         wmsg,
-        { "fallback", "skip", "abort" },
+        { "fallback", "retry", "skip", "abort" },
         run_rec.task_id
       )
       state.save(rdir, st)

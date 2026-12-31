@@ -55,10 +55,22 @@ assert_true(cfg ~= nil, "load_models failed: " .. tostring(cerr))
 -- 1. Config & TOML parsing
 test("config loads and validates models.toml", function()
   assert_eq(cfg.settings.max_parallel_tasks, 3, "max_parallel_tasks")
+  assert_true(cfg.profiles.claude_fable ~= nil, "claude_fable profile missing")
+  assert_eq(cfg.profiles.claude_fable.model, "claude-fable-5-2", "claude_fable model")
+  assert_eq(cfg.profiles.claude_fable.effort, "xhigh", "claude_fable effort")
   assert_true(cfg.profiles.claude_opus ~= nil, "claude_opus profile missing")
+  assert_true(cfg.profiles.agy_carbon ~= nil, "agy_carbon profile missing")
   assert_true(cfg.profiles.agy_neon ~= nil, "agy_neon profile missing")
   assert_true(cfg.profiles.codex_sol ~= nil, "codex_sol profile missing")
   assert_true(cfg.profiles.codex_astra ~= nil, "codex_astra profile missing")
+  assert_eq(cfg.roles.discuss.profile, "agy_carbon", "conductor discuss default is agy_carbon")
+  assert_eq(cfg.roles.discuss.fallback[1], "claude_opus", "conductor discuss #1 backup is claude_opus")
+  assert_eq(cfg.roles.plan.profile, "agy_carbon", "conductor plan default is agy_carbon")
+  assert_eq(cfg.roles.triage.profile, "agy_carbon", "conductor triage default is agy_carbon")
+  assert_eq(cfg.roles.summary.profile, "agy_carbon", "conductor summary default is agy_carbon")
+  assert_eq(cfg.roles.plan_review.profile, "claude_fable", "plan_review default is claude_fable")
+  assert_eq(cfg.roles.plan_review.fallback[1], "claude_opus", "plan_review #1 backup is claude_opus")
+  assert_eq(cfg.roles.plan_review.fresh_session, true, "plan_review enforces fresh_session")
   assert_eq(cfg.roles.code_complex.profile, "agy_neon", "code_complex default")
   assert_eq(cfg.roles.code_simple.profile, "codex_sol", "code_simple default")
   assert_eq(cfg.roles.review.profile, "codex_astra", "review default")
@@ -181,10 +193,15 @@ test("agent supports dynamic role switching, fallback, quota detection, and veri
   local p1 = agent.resolve_profile(cfg, st, "code_complex")
   assert_eq(p1.name, "codex_sol", "run override")
 
-  -- Mark codex_sol exhausted -> automatically falls back to next available
+  -- Mark codex_sol exhausted -> default strict policy (`auto_fallback_on_quota = false`) HALTS without silent downgrade!
   st.exhausted_profiles.codex_sol = { at = "now" }
-  local p2 = agent.resolve_profile(cfg, st, "code_complex")
-  assert_eq(p2.name, "agy_neon", "fallback skips exhausted profile")
+  local p2_strict, p2_err = agent.resolve_profile(cfg, st, "code_complex")
+  assert_eq(p2_strict, nil, "default strict quota policy refuses silent fallback/downgrade")
+  assert_true(tostring(p2_err):find("halted without automatic downgrade", 1, true) ~= nil, "strict quota halt message")
+
+  -- Only when `allow_fallback = true` (opt-in) does resolve_profile walk down the fallback chain
+  local p2 = agent.resolve_profile(cfg, st, "code_complex", nil, { allow_fallback = true })
+  assert_eq(p2.name, "agy_neon", "opt-in fallback skips exhausted profile")
 
   -- Quota detection
   local qhit, _, retry = agent.check_quota_text(cfg, "codex", "You've hit your usage limit. Try again at 2026-12-30 09:00.")
@@ -197,6 +214,18 @@ test("agent supports dynamic role switching, fallback, quota detection, and veri
   })
   assert_eq(c_argv[#c_argv - 1], "--", "claude must terminate variadic --add-dir with --")
   assert_eq(c_argv[#c_argv], "hello", "claude prompt after --")
+
+  -- Zero-memory isolation when Conductor & Plan Reviewer share the EXACT SAME Claude model:
+  local pr_argv, _, pr_sid = agent.build_headless_cmd(cfg, cfg.profiles.claude_fable, "plan_review", {
+    cwd = "/tmp/wt",
+    add_dirs = { "/tmp/cache" },
+    prompt = "audit plan",
+    session_id = "conductor-shared-sid-MUST-BE-STRIPPED",
+  })
+  assert_eq(pr_sid, nil, "plan_review must strip caller session_id for zero-memory isolation")
+  assert_true(util.contains(pr_argv, "--no-session-persistence"), "claude plan_review passes --no-session-persistence")
+  assert_eq(util.contains(pr_argv, "--session-id"), false, "claude plan_review omits --session-id")
+  assert_eq(util.contains(pr_argv, "--resume"), false, "claude plan_review omits --resume")
 
   local a_argv = agent.build_headless_cmd(cfg, cfg.profiles.agy_neon, "code_complex", {
     cwd = "/tmp/wt", add_dirs = { "/tmp/cache" }, prompt = "do work",
@@ -237,6 +266,26 @@ test("verify thrashing breaker and triage decision guard", function()
 
   local td = verify.parse_triage('{"decision":"pass","summary":"bad summary","items":[{"finding_id":"F1","action":"fix","reason":"real bug"}]}', {})
   assert_eq(td.decision, "rework", "authoritative decision recomputed from items")
+
+  -- Plan review guard: deterministically downgrades `approve` -> `revise` if any task has wrong complexity rating!
+  local pr = verify.parse_plan_review({
+    verdict = "approve",
+    summary = "Looks okay",
+    task_assessments = {
+      {
+        task_id = "T1",
+        current_complexity = "simple",
+        recommended_complexity = "complex",
+        complexity_ok = false,
+        owns_ok = true,
+        accept_cmd_ok = true,
+        note = "Touches 4 modules; needs complex coder agy_neon",
+      },
+    },
+    findings = {},
+  })
+  assert_eq(pr.verdict, "revise", "complexity mismatch forces plan_review verdict=revise")
+  assert_eq(pr.complexity_mismatch_count, 1, "complexity_mismatch_count tracked")
 end)
 
 -- 9. Git worktree lifecycle: preflight, clone, parallel worktrees, FF merge, rebase+retest, conflict+backup, push-back
@@ -481,6 +530,82 @@ test("board.render_run_box aligns mixed CJK/ASCII/box borders to exact column wi
   })
   for idx, line in ipairs(narrow) do
     assert_eq(board.display_width(line), 41, "narrow mobile row " .. idx .. " exact width=41")
+  end
+
+  -- Dynamic pane sizing: empty `discuss` stage takes compact ~8 rows (ratio ~0.83 on 52-row screen),
+  -- expanding smoothly when multi-task DAG + active agents appear while capping board share <= 42%!
+  local st_discuss = state.new_state{
+    project = "oh-my-aiworkflow",
+    work = "检查工作流",
+    origin_repo = "/repo",
+    is_git = true,
+    branch = "aiw/检查工作流",
+  }
+  st_discuss.stage = "discuss"
+  state.record_event(st_discuss, "created", "initialized discuss")
+  local r_disc = board.desired_board_rows(cfg, tmp_root, st_discuss, { columns = 185, inspect_artifacts = false })
+  assert_true(r_disc >= 7 and r_disc <= 9, "discuss board needs only ~8 rows, got " .. tostring(r_disc))
+  local ratio_disc = board.compute_board_split_ratio(r_disc, 52)
+  assert_true(ratio_disc >= 0.80 and ratio_disc <= 0.88, "discuss split gives >80% to Discuss on 52-row display, got " .. tostring(ratio_disc))
+
+  local r_work = board.desired_board_rows(cfg, tmp_root, st, { columns = 185, inspect_artifacts = false })
+  assert_true(r_work > r_disc, "3-task working board requests more rows than 0-task discuss board")
+  local ratio_work = board.compute_board_split_ratio(r_work, 52)
+  assert_true(ratio_work < ratio_disc and ratio_work >= 0.55, "working split allocates more room to board while keeping >=55% for Discuss")
+
+  local ratio_huge = board.compute_board_split_ratio(40, 52)
+  assert_true(ratio_huge >= 0.55, "huge task list never starves Discuss pane below 55%")
+
+  -- Pre-dispatch `plan_review` (`PR` row) renders on the Progress Board just like formal tasks!
+  local st_pr = state.new_state{
+    project = "Project_My_Daily_News",
+    work = "评审看板测试",
+    origin_repo = "/repo",
+    is_git = true,
+    branch = "aiw/评审看板测试",
+  }
+  st_pr.stage = "plan_review"
+  st_pr.plan_review_round = 1
+  st_pr.task_order = { "T1", "T2" }
+  st_pr.tasks = {
+    T1 = { id = "T1", title = "核心状态机重构", complexity = "complex", status = "pending", owns = { "a.lua", "b.lua" } },
+    T2 = { id = "T2", title = "更新说明文档", complexity = "simple", status = "pending", owns = { "README.md" } },
+  }
+  st_pr.active_runs = {
+    PLAN_REVIEW = {
+      run_key = "PLAN_REVIEW",
+      role = "plan_review",
+      phase = "plan_review",
+      round = 1,
+      profile_name = "claude_fable",
+      tool = "claude",
+      model = "claude-fable-5-2",
+      started_epoch = 955,
+    },
+  }
+  local pr_box = board.render_run_box(cfg, tmp_root, st_pr, {
+    columns = 120,
+    rows = 24,
+    now_epoch = 1000,
+    inspect_worktrees = false,
+    inspect_artifacts = false,
+  })
+  local pr_joined = table.concat(pr_box, "\n")
+  assert_true(pr_joined:find("▶ PR %[方案评审中 · 45s%]", 1) ~= nil, "live spotlight shows ▶ PR [方案评审中 · 45s]")
+  assert_true(pr_joined:find("● 方案评审中", 1, true) ~= nil, "table row shows ● 方案评审中")
+  assert_true(pr_joined:find("○ 等 PR 评审", 1, true) ~= nil, "subtask rows show ○ 等 PR 评审 with difficulty routing")
+  for idx, line in ipairs(pr_box) do
+    assert_eq(board.display_width(line), 120, "PR wide board row " .. idx .. " exact width=120")
+  end
+  local pr_narrow = board.render_run_box(cfg, tmp_root, st_pr, {
+    columns = 41,
+    rows = 24,
+    now_epoch = 1000,
+    inspect_worktrees = false,
+    inspect_artifacts = false,
+  })
+  for idx, line in ipairs(pr_narrow) do
+    assert_eq(board.display_width(line), 41, "PR narrow mobile row " .. idx .. " exact width=41")
   end
 end)
 

@@ -5,6 +5,9 @@
 2. 不确定代码现状或依赖关系时，先只读查阅原仓库（或建议派发只读 `research`），**严禁臆测**。
 3. **本阶段不修改业务代码**，也不要在原仓库执行 `git commit` / `git checkout` / `git push`。
 4. 修改已经冻结且进入实现的 Spec 时，**必须走变更单（CR：`wf` → `Submit Change Request (CR)…`）**，不得静默覆盖。
+5. **模型分工与额度卡停红线（严禁私自降级模型或调低思考强度）**：
+   - 每个新需求都必须默认恢复 `config/models.toml` 的标准异构分工（指挥 `agy_carbon`、方案拆解评审 `claude_fable/xhigh`、复杂写码 `agy_neon`、简单写码 `codex_sol/xhigh`、代码审查 `codex_astra/high`）。即使上一轮需求曾临时切换过模型，**新一轮需求也严禁自行沿用**；`02-plan.json` 所有子任务的 `profile` 默认必须填 `null`，且**严禁用脚本直改 `state.json`**。
+   - **全角色超额即卡停、严禁私自降级思考强度**：无论是方案评审（`plan_review`）、写码工人（`code_complex`/`code_simple`）、代码审查（`review`）还是调研（`research`），一旦额度不足，系统均不会自动降级，而是立即卡停在 `[quota]` 闸门并通知你；你必须第一时间向用户明确告知“哪个角色的哪个模型因额度不足已卡停”，等用户明确拍板后才能代跑 `wf override` 或 `wf resolve ... action=fallback|retry`（**严禁自行降级模型或调低 `xhigh`/`high` 思考强度**）。若你自身额度即将或已经不足，也必须直接告知用户卡停。
 
 ## 冻结 Spec 规范（写入指定 `Spec` 路径）
 达成共识后，按以下结构写入（足够让后续 `plan` 零歧义分拆）：
@@ -16,16 +19,24 @@
 - **预计涉及文件与风险**：核心文件/目录、是否涉及锁文件或外部依赖
 - **环境准备与测试命令**：`base_branch`（如非 `main`）、`setup_cmd`、`test_cmd`、依赖的本地样本文件
 
-## 阶段衔接（默认全自动一气呵成，保留分步能力）
+## 阶段衔接（方案拆解 → 独立零记忆评审 → 用户最终拍板开工）
 - **纯需求讨论（非 git / 空目录）**：写完 Spec 即可收尾，不会 clone、也不派发代码任务。
-- **Git 项目**：一旦用户在对话中确认需求方案（如“确认”、“按推荐做”、“开始吧”）：
-  1. 立即写入冻结版 `<Run dir>/01-spec.md`。
-  2. 直接按 `schemas/plan.schema.json` 生成 `<Run dir>/02-plan.json`（分拆前务必 `grep` 核对 `tests/` 下受影响的既有测试文件一并纳入对应 `owns`）。
-  3. **除非用户明确要求“先看分拆计划再手动审批”，否则不要停下来等用户敲命令**——直接执行一键启动命令：
-     `wf start run_dir=<Run dir>`
-     （该命令会自动校验加载 `02-plan.json`、本地 clone 到 `~/aiw/<project>/<work>` 的 `aiw/<work>` 分支、提交冻结文档并启动后台 `wf_daemon`，随后从并发写码 → 测试 → 独立审查 → 裁决 → 合回 → 生成 `03-summary.md` → 推回本地原仓库分支将全程无人值守自动跑完！）
-  4. 若当前对话属于**上一轮已完成需求结束后的同一个 `Discuss` 窗口**，用户又提出了**全新的独立需求 `<new_work>`**：直接运行 `wf new repo=<原仓库路径> work=<new_work> reuse_discuss=true` 即可原地初始化新 `<Run dir>`（自动继承当前指挥模型、自动关闭上一个需求的旧进度看板并切换到新看板），切勿手工拼写 `state.json`。
-  5. 用户若想手动分步操作，仍可随时使用 `wf plan` / `wf load-plan` / `wf approve-plan` / `wf push-back` / `wf cleanup` 或 `wf` 菜单。
+- **Git 项目（两步确认机制，严禁跳过评审直接 `wf start`）**：
+  1. **第一步（定方案与拆解，发起独立评审）**：当用户在讨论中同意需求方案（如“确认方案”、“按推荐拆解/准备开工”）后：
+     - 立即写入冻结版 `<Run dir>/01-spec.md` 与 `<Run dir>/02-plan.json`（分拆前务必 `grep` 核对 `tests/` 下受影响的既有测试文件一并纳入对应 `owns`；所有任务的 `profile` 默认填 `null`）。
+     - **此时严禁直接运行 `wf start` 分发任务，也严禁绕过 `wf` 直接手敲 `claude`/`codex`/`agy` 命令跑评审（手敲命令不会写入 `state.json`，会导致底部进度看板无法显示评审进度）！** 必须统一执行开工前独立评审命令：
+       `wf review-plan run_dir=<Run dir>`
+       （系统会自动在底部进度看板上像正式任务一样展开 `PR` 评审行与各子任务预览、实时展示 `plan_review` Agent［默认 `claude_fable` `xhigh`，备选 `claude_opus` `xhigh`］的零记忆评审动作与耗时，并产出 `<Run dir>/02-plan-review.md` 与 `02-plan-review.json`）。
+  2. **第二步（汇总呈现「拆解方案 + 独立评审意见」，等用户最终同意开工）**：
+     - 阅读 `<Run dir>/02-plan-review.md`，在对话框中向用户清晰展示：
+       ① **任务拆解与困难度评级表**（每个子任务干什么、`complexity` 评级 → 对应由哪个模型写代码）；
+       ② **独立评审员的结论与具体发现**（含难度评级核验、`owns`/测试边界或方案建议，并附上你的采纳/调整建议）。
+     - **在此停下等待用户结合评审和拆解方案做最终拍板**！
+     - 若用户要求按评审意见微调方案或难度评级，先更新 `<Run dir>/01-spec.md` 与 `<Run dir>/02-plan.json`（重大改动可重跑一次 `wf review-plan`）；**只有收到用户明确的最终“同意开工”确认后**，才执行：
+       `wf start run_dir=<Run dir>`
+       （此时正式本地 clone 到 `~/aiw/<project>/<work>` 的 `aiw/<work>` 分支、归档冻结 `01-spec.md` / `02-plan.json` / `02-plan-review.md` 并启动后台 `wf_daemon` 自动推进并发写码、测试、代码审查、裁决、合回与最终汇总推回）。
+  3. 若当前对话属于**上一轮已完成需求结束后的同一个 `Discuss` 窗口**，用户又提出了**全新的独立需求 `<new_work>`**：直接运行 `wf new repo=<原仓库路径> work=<new_work> reuse_discuss=true` 即可原地初始化新 `<Run dir>`（自动继承当前指挥模型、自动关闭上一个需求的旧进度看板并切换到新看板），切勿手工拼写 `state.json`。
+  4. 用户若想手动分步操作，仍可随时使用 `wf plan` / `wf load-plan` / `wf review-plan` / `wf approve-plan` / `wf push-back` / `wf cleanup` 或 `wf` 菜单。
 
 ## 执行期闸门请示与代办规范（收到 `[编排器自动汇报]` 时）
 当后台 `wf_daemon` 向你发来 `[编排器自动汇报 · 需你向用户请示拍板]`、`[编排器自动汇报 · 待验收]` 或 `[编排器自动汇报 · 已全部完成并推回原仓库]` 时，**你是用户唯一的交互入口**：
