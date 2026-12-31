@@ -64,6 +64,8 @@ function M.new_state(opts)
     last_fallback_alert_key = nil,
     created_at = now,
     created_epoch = os.time(),
+    busy_seconds = 0,
+    budget_bonus = { invocations = 0, seconds = 0 },
     updated_at = now,
     control_seq = 0,
     total_invocations = 0,
@@ -143,11 +145,33 @@ function M.merge_control_updates(disk_st, mem_st)
   if (tonumber(disk_st.spec_version) or 1) > (tonumber(mem_st.spec_version) or 1) then
     mem_st.spec_version = disk_st.spec_version
   end
+  if disk_st.spec_path ~= nil then
+    mem_st.spec_path = disk_st.spec_path
+  end
   if type(disk_st.changes) == "table" and #disk_st.changes > #(mem_st.changes or {}) then
     mem_st.changes = util.deepcopy(disk_st.changes)
   end
   if disk_st.stage == "aborted" or disk_st.stage == "done" then
     mem_st.stage = disk_st.stage
+  elseif mem_st.stage == "summary" and disk_st.stage == "working" then
+    mem_st.stage = "working"
+    mem_st.summary_path = disk_st.summary_path
+  end
+
+  -- Preserve active runtime accumulation and sync control-plane budget extensions
+  mem_st.busy_seconds = math.max(tonumber(mem_st.busy_seconds) or 0, tonumber(disk_st.busy_seconds) or 0)
+  if type(disk_st.budget_bonus) == "table" then
+    mem_st.budget_bonus = {
+      invocations = tonumber(disk_st.budget_bonus.invocations) or 0,
+      seconds = tonumber(disk_st.budget_bonus.seconds) or 0,
+    }
+  end
+  if disk_st.budget_blocked_run == nil and (
+    mem_st.stage == "working"
+    or mem_st.stage == "aborted"
+    or (mem_st.waiting_human and not disk_st.waiting_human)
+  ) then
+    mem_st.budget_blocked_run = nil
   end
 
   -- Sync exhausted_profiles from disk when a control action updated/cleared quota flags
@@ -161,20 +185,101 @@ function M.merge_control_updates(disk_st, mem_st)
     end
   end
 
-  -- Preserve per-task user overrides / skip / retry resolutions on waiting tasks
+  -- Sync newly added tasks & plan ordering from control-plane CR plan updates
+  mem_st.tasks = mem_st.tasks or {}
+  if type(disk_st.task_order) == "table" and #disk_st.task_order > 0 then
+    local order_changed = (#(mem_st.task_order or {}) ~= #disk_st.task_order)
+    if not order_changed then
+      for i = 1, #disk_st.task_order do
+        if mem_st.task_order[i] ~= disk_st.task_order[i] then
+          order_changed = true
+          break
+        end
+      end
+    end
+    if order_changed then
+      mem_st.task_order = util.deepcopy(disk_st.task_order)
+    end
+  end
+
+  -- Preserve per-task user overrides / skip / retry / unfreeze / extend_budget / CR plan updates
+  local cleared_any_task_waiting = false
   for tid, dt in pairs(disk_st.tasks or {}) do
-    local mt = mem_st.tasks and mem_st.tasks[tid]
-    if mt and type(dt) == "table" then
+    local mt = mem_st.tasks[tid]
+    if not mt and type(dt) == "table" then
+      mem_st.tasks[tid] = util.deepcopy(dt)
+    elseif mt and type(dt) == "table" then
+      -- Sync control-plane plan contract fields (accept_cmd/test_points/description/owns/depends_on)
+      if dt.title ~= nil then mt.title = dt.title end
+      if dt.description ~= nil then mt.description = dt.description end
+      if dt.complexity ~= nil then mt.complexity = dt.complexity end
+      if type(dt.owns) == "table" then mt.owns = util.deepcopy(dt.owns) end
+      if type(dt.test_points) == "table" then mt.test_points = util.deepcopy(dt.test_points) end
+      if type(dt.depends_on) == "table" then mt.depends_on = util.deepcopy(dt.depends_on) end
+      if dt.accept_cmd ~= nil then mt.accept_cmd = dt.accept_cmd end
+      if dt.touches_lockfile == true then
+        mt.touches_lockfile = true
+      elseif dt.touches_lockfile == false and #(mt.lockfiles_changed or {}) == 0 then
+        mt.touches_lockfile = false
+      end
+      local d_cv = tonumber(dt.contract_version) or 1
+      local m_cv = tonumber(mt.contract_version) or 1
+      if d_cv > m_cv then
+        mt.contract_version = d_cv
+        mt.reviewed_tree = nil
+        mt.verified_contract_version = nil
+        mt.tree_mismatch_count = 0
+        local mbphase = mt.budget_blocked_run and (mt.budget_blocked_run.phase or mt.budget_blocked_run.role)
+        if dt.needs_reverify == true
+          or mt.status == "verifying"
+          or mt.status == "reviewing"
+          or mt.status == "triaging"
+          or mt.status == "merging"
+          or mt.status == "awaiting_conductor"
+          or mbphase == "review"
+          or mbphase == "triage"
+        then
+          mt.needs_reverify = true
+          if mbphase == "review" or mbphase == "triage" then
+            mt.budget_blocked_run = nil
+          end
+          if mt.status == "awaiting_conductor" then
+            mt.awaiting_step = nil
+            mt.awaiting_prompt = nil
+            mt.awaiting_review_path = nil
+            mt.awaiting_contract_version = nil
+          end
+        end
+      end
+      if dt.needs_reverify == true and (d_cv > m_cv or mt.status ~= "verifying") then
+        mt.needs_reverify = true
+        mt.reviewed_tree = nil
+        mt.verified_contract_version = nil
+        mt.budget_blocked_run = util.deepcopy(dt.budget_blocked_run)
+      end
       if dt.override ~= nil then mt.override = dt.override end
-      if dt.escalated_block_id ~= nil then mt.escalated_block_id = dt.escalated_block_id end
+      if dt.escalated_block_id ~= nil then
+        mt.escalated_block_id = dt.escalated_block_id
+        if dt.escalated_block_id ~= "" and dt.budget_blocked_run == nil then
+          mt.budget_blocked_run = nil
+        end
+        if dt.escalated_block_id ~= "" and dt.needs_reverify == nil then
+          mt.needs_reverify = nil
+        end
+      end
       if dt.escalated_meta_path ~= nil then mt.escalated_meta_path = dt.escalated_meta_path end
       if dt.status == "skipped" then
+        if mt.waiting_human then cleared_any_task_waiting = true end
         mt.status = "skipped"
         mt.waiting_human = false
         mt.waiting_kind = nil
         mt.waiting_reason = nil
         mt.waiting_options = {}
+        mt.budget_blocked_run = nil
+        mt.needs_reverify = nil
+        mt.pending_rework_context = nil
       elseif mt.waiting_human and not dt.waiting_human then
+        cleared_any_task_waiting = true
         mt.status = dt.status
         mt.round = dt.round
         mt.error_signatures = util.deepcopy(dt.error_signatures or {})
@@ -182,16 +287,28 @@ function M.merge_control_updates(disk_st, mem_st)
         mt.waiting_kind = nil
         mt.waiting_reason = nil
         mt.waiting_options = {}
+        mt.budget_blocked_run = util.deepcopy(dt.budget_blocked_run)
+        mt.needs_reverify = dt.needs_reverify
+        mt.pending_rework_context = dt.pending_rework_context
+        mt.spec_change_notice = dt.spec_change_notice
+        mt.spec_change_round = dt.spec_change_round
+        mt.spec_change_result_path = dt.spec_change_result_path
+        mt.spec_change_test_log = dt.spec_change_test_log
       end
     end
   end
 
   -- Reconcile top-level waiting flag
-  if disk_st.waiting_human and disk_st.waiting_kind == "spec_change" then
+  if disk_st.waiting_human and (disk_st.waiting_kind == "spec_change" or cleared_any_task_waiting) then
     mem_st.waiting_human = true
     mem_st.waiting_kind = disk_st.waiting_kind
     mem_st.waiting_reason = disk_st.waiting_reason
     mem_st.waiting_options = util.deepcopy(disk_st.waiting_options or {})
+    if cleared_any_task_waiting then
+      mem_st.last_conductor_notify_key = nil
+      mem_st.conductor_notify_state = nil
+      mem_st.last_fallback_alert_key = nil
+    end
   elseif mem_st.waiting_human and not disk_st.waiting_human then
     M.clear_waiting(mem_st)
     mem_st.last_conductor_notify_key = nil
@@ -228,7 +345,10 @@ local STATE_JSON_SHAPE = {
     "tasks.*.rejected_findings",
     "tasks.*.run_history",
     "tasks.*.scope_drift",
+    "tasks.*.budget_blocked_run.extra_add_dirs",
+    "budget_blocked_run.extra_add_dirs",
     "active_runs.*.extra_add_dirs",
+    "active_runs.*.blocked_intervals",
   },
 }
 
@@ -269,6 +389,13 @@ function M.load(rdir)
   st.changes = st.changes or {}
   st.events = st.events or {}
   st.warnings = st.warnings or {}
+  st.busy_seconds = tonumber(st.busy_seconds) or 0
+  if type(st.budget_bonus) ~= "table" then
+    st.budget_bonus = { invocations = 0, seconds = 0 }
+  else
+    st.budget_bonus.invocations = tonumber(st.budget_bonus.invocations) or 0
+    st.budget_bonus.seconds = tonumber(st.budget_bonus.seconds) or 0
+  end
   return st
 end
 

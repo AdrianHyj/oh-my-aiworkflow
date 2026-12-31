@@ -44,6 +44,42 @@ local function resolve_run_dir()
   error("missing run_dir (or project + work)", 0)
 end
 
+local function string_list_equal(a, b)
+  a = type(a) == "table" and a or {}
+  b = type(b) == "table" and b or {}
+  if #a ~= #b then return false end
+  for i = 1, #a do
+    if tostring(a[i]) ~= tostring(b[i]) then return false end
+  end
+  return true
+end
+
+local function string_set_equal(a, b)
+  a = type(a) == "table" and a or {}
+  b = type(b) == "table" and b or {}
+  if #a ~= #b then return false end
+  local sa, sb = {}, {}
+  for i = 1, #a do sa[i] = tostring(a[i]) end
+  for i = 1, #b do sb[i] = tostring(b[i]) end
+  table.sort(sa)
+  table.sort(sb)
+  for i = 1, #sa do
+    if sa[i] ~= sb[i] then return false end
+  end
+  return true
+end
+
+local function task_contract_changed(old, new_t)
+  if type(old) ~= "table" or type(new_t) ~= "table" then return false end
+  if tostring(old.title or "") ~= tostring(new_t.title or "") then return true end
+  if tostring(old.accept_cmd or "") ~= tostring(new_t.accept_cmd or "") then return true end
+  if tostring(old.description or "") ~= tostring(new_t.description or "") then return true end
+  if not string_list_equal(old.test_points, new_t.test_points) then return true end
+  if not string_list_equal(old.owns, new_t.owns) then return true end
+  if not string_set_equal(old.depends_on, new_t.depends_on) then return true end
+  return false
+end
+
 local function sync_plan_into_state(rdir, st, plan_path)
   local plan = must(util.read_json(plan_path))
   local valid, errs = dag.validate_plan(plan)
@@ -52,7 +88,9 @@ local function sync_plan_into_state(rdir, st, plan_path)
   end
 
   local prev_tasks = st.tasks or {}
-  local is_midflight = st.cloned == true and (st.stage == "dispatch" or st.stage == "working" or st.stage == "verify")
+  local is_midflight = st.cloned == true and (
+    st.stage == "dispatch" or st.stage == "working" or st.stage == "verify" or st.stage == "summary"
+  )
   st.tasks = {}
   st.task_order = {}
   local lock_pats = (cfg.settings and cfg.settings.lockfile_patterns) or {}
@@ -75,20 +113,97 @@ local function sync_plan_into_state(rdir, st, plan_path)
       entry.last_tool = old.last_tool
       entry.last_model = old.last_model
       entry.last_session_id = old.last_session_id
+      entry.code_role = old.code_role
       entry.override = old.override
+      entry.error_signatures = old.error_signatures
+      entry.run_history = old.run_history
+      entry.reviewed_tree = old.reviewed_tree
+      entry.contract_version = tonumber(old.contract_version) or 1
+      entry.verified_contract_version = old.verified_contract_version
+      entry.brief_contract_version = old.brief_contract_version
+      entry.brief_spec_path = old.brief_spec_path
+      entry.current_brief_context = old.current_brief_context
+      entry.current_brief_round = old.current_brief_round
+      entry.tree_mismatch_count = old.tree_mismatch_count
+      entry.tree_mismatch_round = old.tree_mismatch_round
+      entry.needs_merge_test = old.needs_merge_test
       entry.rejected_findings = old.rejected_findings
       entry.waiting_human = old.waiting_human
       entry.waiting_kind = old.waiting_kind
       entry.waiting_reason = old.waiting_reason
       entry.waiting_options = old.waiting_options
+      entry.awaiting_step = old.awaiting_step
+      entry.awaiting_round = old.awaiting_round
+      entry.awaiting_prompt = old.awaiting_prompt
+      entry.awaiting_review_path = old.awaiting_review_path
+      entry.awaiting_contract_version = old.awaiting_contract_version
+      entry.escalated_block_id = old.escalated_block_id
+      entry.escalated_meta_path = old.escalated_meta_path
+      entry.spec_change_notice = old.spec_change_notice
+      entry.spec_change_round = old.spec_change_round
+      entry.spec_change_result_path = old.spec_change_result_path
+      entry.spec_change_test_log = old.spec_change_test_log
+      entry.worker_spec_change_notice = old.worker_spec_change_notice
+      entry.worker_spec_change_round = old.worker_spec_change_round
+      entry.pending_rework_context = old.pending_rework_context
+      entry.budget_blocked_run = old.budget_blocked_run
+      entry.needs_reverify = old.needs_reverify
       entry.scope_drift = nil
+      if old.status ~= "done" and old.status ~= "skipped" and task_contract_changed(old, entry) then
+        -- Verification/review contract changed via mid-run plan update:
+        -- bump contract_version, invalidate stale reviewed_tree, and require re-verification
+        -- for any task that already entered verification/review/triage/merge/awaiting_conductor
+        -- or has a pending review/triage budget resume.
+        entry.contract_version = (tonumber(old.contract_version) or 1) + 1
+        entry.reviewed_tree = nil
+        entry.verified_contract_version = nil
+        entry.tree_mismatch_count = 0
+        local bphase = old.budget_blocked_run and (old.budget_blocked_run.phase or old.budget_blocked_run.role)
+        local post_code = (
+          old.status == "verifying"
+          or old.status == "reviewing"
+          or old.status == "triaging"
+          or old.status == "merging"
+          or old.status == "awaiting_conductor"
+          or bphase == "review"
+          or bphase == "triage"
+          or (type(old.reviewed_tree) == "string" and old.reviewed_tree ~= "")
+          or old.needs_reverify == true
+        )
+        if post_code then
+          entry.needs_reverify = true
+          if bphase == "review" or bphase == "triage" then
+            entry.budget_blocked_run = nil
+          end
+          if old.status == "awaiting_conductor" then
+            entry.awaiting_step = nil
+            entry.awaiting_prompt = nil
+            entry.awaiting_review_path = nil
+            entry.awaiting_contract_version = nil
+          end
+        end
+      end
     else
       entry.status = "pending"
       entry.round = 0
+      entry.contract_version = 1
     end
     entry.touches_lockfile = dag.task_touches_lockfile(entry, lock_pats)
     st.tasks[t.id] = entry
     st.task_order[#st.task_order + 1] = t.id
+  end
+
+  if is_midflight and st.stage == "summary" and not dag.all_done(st) then
+    -- New or unfinished tasks added while paused at summary: clear stale summary resume
+    -- and return to working so unfinished tasks execute before any summary/push-back.
+    st.stage = "working"
+    st.summary_path = nil
+    if st.budget_blocked_run then
+      local rphase = st.budget_blocked_run.phase or st.budget_blocked_run.role
+      if rphase == "summary" then
+        st.budget_blocked_run = nil
+      end
+    end
   end
 
   if st.cloned and st.clone_dir and util.file_exists(util.join_path(st.clone_dir, ".git")) then
@@ -281,7 +396,7 @@ if cmd == "help" then
       "ready        (run_dir)",
       "override     (run_dir, role, profile, reopen_discuss?)",
       "cr           (run_dir, reason, impacted?)",
-      "resolve      (run_dir, action=retry|escalate|fallback|skip|unfreeze|pause_conductor|resume_conductor|abort, profile?, task_id?)",
+      "resolve      (run_dir, action=retry|escalate|fallback|skip|unfreeze|extend_budget|pause_conductor|resume_conductor|abort, profile?, task_id?)",
       "push-back    (run_dir, skip_prompt?)",
       "cleanup      (run_dir, mode=all|clone, force?)",
       "discard      (run_dir, close_session?)",
@@ -885,7 +1000,11 @@ elseif cmd == "wait-handover" then
 elseif cmd == "cr" then
   local rdir = resolve_run_dir()
   local st = must(state.load(rdir))
-  local reason = must(args.reason, "missing reason")
+  local raw_reason = must(args.reason, "missing reason")
+  local reason = util.trim(tostring(raw_reason):gsub("[\r\n]+", " "):gsub("[ \t]+", " "))
+  if reason == "" then
+    error("missing reason", 0)
+  end
   local impacted = {}
   if type(args.impacted) == "string" and args.impacted ~= "" then
     for id in args.impacted:gmatch("[^,%s]+") do impacted[#impacted + 1] = id end
@@ -897,14 +1016,18 @@ elseif cmd == "cr" then
   local cr_id = string.format("CR-%03d", cr_num)
   local cr_rel = util.join_path(st.docs_dir or ("docs/" .. st.work), "changes", cr_id .. ".md")
   local cr_abs = (st.cloned and st.clone_dir) and util.join_path(st.clone_dir, cr_rel) or util.join_path(rdir, "changes", cr_id .. ".md")
-  local md = string.format(
+  local function fmt_cr_list(list)
+    if type(list) ~= "table" or #list == 0 then return "无" end
+    return table.concat(list, ", ")
+  end
+  local md = util.strip_trailing_whitespace(string.format(
     "# %s\n\n- Date: %s\n- Previous spec version: v%d\n- Reason: %s\n- Completed affected (create follow-up task): %s\n- Active affected (choose wait vs abort): %s\n- Pending affected (update brief before dispatch): %s\n- Transitive downstream: %s\n",
     cr_id, util.now_iso(), st.spec_version or 1, reason,
-    table.concat(impact.completed_affected, ", "),
-    table.concat(impact.active_affected, ", "),
-    table.concat(impact.pending_affected, ", "),
-    table.concat(impact.downstream, ", ")
-  )
+    fmt_cr_list(impact.completed_affected),
+    fmt_cr_list(impact.active_affected),
+    fmt_cr_list(impact.pending_affected),
+    fmt_cr_list(impact.downstream)
+  ))
   must(util.atomic_write(cr_abs, md))
   st.spec_version = (st.spec_version or 1) + 1
   st.freeze_dispatch = true
@@ -944,6 +1067,8 @@ elseif cmd == "resolve" then
       local t = st.tasks[task_id]
       t.override = prof
       t.status = "pending"
+      t.budget_blocked_run = nil
+      t.needs_reverify = nil
       state.clear_waiting(st, task_id)
       state.record_event(st, "fallback", task_id .. " switched to " .. prof)
     else
@@ -956,17 +1081,46 @@ elseif cmd == "resolve" then
   elseif action == "retry" then
     if task_id and st.tasks[task_id] then
       local t = st.tasks[task_id]
-      t.status = "pending"
-      t.error_signatures = {}
-      t.round = math.max(0, (t.round or 1) - 1)
-      state.clear_waiting(st, task_id)
-      state.record_event(st, "retry", "requeued " .. task_id)
-    else
-      if st.stage == "summary" and not st.summary_path then
-        st.stage = "working"
+      if t.budget_blocked_run ~= nil or t.needs_reverify == true then
+        -- Preserve budget_blocked_run / needs_reverify, round, and blocked phase so daemon 1d retries
+        -- the exact blocked step (or re-verifies after a plan change) without rolling back to re-coding.
+        t.status = "waiting"
+        state.clear_waiting(st, task_id)
+        local step_desc = (t.budget_blocked_run and (t.budget_blocked_run.phase or t.budget_blocked_run.role)) or "reverify"
+        state.record_event(
+          st,
+          "retry",
+          string.format("retrying blocked %s step for %s", tostring(step_desc), task_id)
+        )
+      else
+        t.status = "pending"
+        t.error_signatures = {}
+        t.worker_spec_change_notice = nil
+        t.worker_spec_change_round = nil
+        t.spec_change_notice = nil
+        t.spec_change_round = nil
+        t.spec_change_result_path = nil
+        t.spec_change_test_log = nil
+        t.round = math.max(0, (t.round or 1) - 1)
+        state.clear_waiting(st, task_id)
+        state.record_event(st, "retry", "requeued " .. task_id)
       end
-      state.clear_waiting(st)
-      state.record_event(st, "retry", "retrying run-level step")
+    else
+      if st.budget_blocked_run ~= nil then
+        -- Preserve run-level budget_blocked_run (e.g. summary) & stage so daemon 1d retries it directly.
+        state.clear_waiting(st)
+        state.record_event(
+          st,
+          "retry",
+          string.format("retrying blocked run-level step (%s)", tostring(st.budget_blocked_run.phase or st.budget_blocked_run.role or "run"))
+        )
+      else
+        if st.stage == "summary" and not st.summary_path then
+          st.stage = "working"
+        end
+        state.clear_waiting(st)
+        state.record_event(st, "retry", "retrying run-level step")
+      end
     end
     must(save_control(rdir, st))
     return { ok = true, action = action, task_id = task_id }
@@ -1004,6 +1158,10 @@ elseif cmd == "resolve" then
     })
     t.escalated_block_id = pane.block_id
     t.escalated_meta_path = esc_meta
+    -- Interactive takeover invalidates any stale budget-blocked review/triage step;
+    -- exiting escalation will re-verify and start fresh review from the edited worktree.
+    t.budget_blocked_run = nil
+    t.needs_reverify = nil
     state.record_event(st, "escalate", "opened interactive escalation pane for " .. task_id, { block_id = pane.block_id })
     must(save_control(rdir, st))
     return { ok = true, block_id = pane.block_id, task_id = task_id }
@@ -1012,6 +1170,11 @@ elseif cmd == "resolve" then
     local blocked_downstream = {}
     if task_id and st.tasks[task_id] then
       st.tasks[task_id].status = "skipped"
+      st.tasks[task_id].budget_blocked_run = nil
+      st.tasks[task_id].needs_reverify = nil
+      st.tasks[task_id].pending_rework_context = nil
+      st.tasks[task_id].current_brief_context = nil
+      st.tasks[task_id].current_brief_round = nil
       state.clear_waiting(st, task_id)
       state.record_event(st, "skip", "skipped " .. task_id)
       for _, tid in ipairs(st.task_order or {}) do
@@ -1053,17 +1216,38 @@ elseif cmd == "resolve" then
     for _, tid in ipairs(st.task_order or {}) do
       local t = st.tasks[tid]
       if t and t.status == "waiting" and t.waiting_kind == "spec_change" then
-        local rnd = tonumber(t.round) or 1
+        local rnd = math.max(1, tonumber(t.spec_change_round or t.round) or 1)
         local tdir = state.task_dir(rdir, tid)
         local tri_path = util.join_path(tdir, string.format("triage-%d.json", rnd))
         local rev_path = util.join_path(tdir, string.format("review-%d.json", rnd))
-        local marker = "<!-- rework-after-spec-change-r" .. tostring(rnd) .. " -->"
-        if util.file_exists(tri_path) and not tostring(t.description or ""):find(marker, 1, true) then
-          t.description = tostring(t.description or "") .. string.format(
-            "\n\n%s\n## 返工要求（Spec 修订后续做 Round %d）\n请重新阅读最新 Spec `%s`、上一轮审查 `%s` 与裁决 `%s`，在当前保留的 worktree 基础上修复全部 `fix` 与 `needs_spec_change` 条目并重跑全量 `accept_cmd`。",
-            marker, rnd + 1, tostring(st.spec_path or ""), rev_path, tri_path
-          )
+        local res_path = t.spec_change_result_path or util.join_path(tdir, string.format("result-%d.md", rnd))
+        local test_log = t.spec_change_test_log or util.join_path(tdir, string.format("test-%d.log", rnd))
+
+        local ctx_lines = {
+          string.format("Spec / Plan 已修订后继续执行（接续 Round %d -> Round %d）：", rnd, rnd + 1),
+          "- 最新 Spec: `" .. tostring(st.spec_path or "") .. "`",
+        }
+        if t.spec_change_result_path or util.file_exists(res_path) then
+          ctx_lines[#ctx_lines + 1] = "- 上一轮结果报告: `" .. res_path .. "`"
         end
+        if t.spec_change_test_log or util.file_exists(test_log) then
+          ctx_lines[#ctx_lines + 1] = "- 上一轮测试日志: `" .. test_log .. "`"
+        end
+        if util.file_exists(tri_path) then
+          ctx_lines[#ctx_lines + 1] = "- 上一轮审查: `" .. rev_path .. "`"
+          ctx_lines[#ctx_lines + 1] = "- 上一轮裁决: `" .. tri_path .. "`"
+        end
+        if type(t.spec_change_notice) == "string" and t.spec_change_notice ~= "" then
+          ctx_lines[#ctx_lines + 1] = "- 上一轮上报的 NEEDS_SPEC_CHANGE: " .. t.spec_change_notice
+        end
+        ctx_lines[#ctx_lines + 1] = "请基于当前保留的 worktree 和更新后的 Spec/Owns 继续完成任务并重跑全量 `accept_cmd`。"
+        t.pending_rework_context = table.concat(ctx_lines, "\n")
+
+        t.spec_change_notice = nil
+        t.spec_change_round = nil
+        t.spec_change_result_path = nil
+        t.spec_change_test_log = nil
+        t.needs_reverify = nil
         t.status = "pending"
         t.error_signatures = {}
         state.clear_waiting(st, tid)
@@ -1076,6 +1260,60 @@ elseif cmd == "resolve" then
     state.record_event(st, "unfreeze", "dispatch resumed" .. (#requeued > 0 and (" (requeued " .. table.concat(requeued, ",") .. ")") or ""))
     must(save_control(rdir, st))
     return { ok = true, freeze_dispatch = false, requeued = requeued }
+
+  elseif action == "extend_budget" then
+    local add_inv = (cfg.settings and tonumber(cfg.settings.max_total_invocations)) or 0
+    local add_sec = (cfg.settings and tonumber(cfg.settings.max_run_seconds)) or 0
+    if type(st.budget_bonus) ~= "table" then
+      st.budget_bonus = { invocations = 0, seconds = 0 }
+    end
+    if add_inv > 0 then
+      st.budget_bonus.invocations = (tonumber(st.budget_bonus.invocations) or 0) + add_inv
+    end
+    if add_sec > 0 then
+      st.budget_bonus.seconds = (tonumber(st.budget_bonus.seconds) or 0) + add_sec
+    end
+
+    local resumed = {}
+    for _, tid in ipairs(st.task_order or {}) do
+      local t = st.tasks[tid]
+      if t
+        and not (t.escalated_block_id and t.escalated_block_id ~= "")
+        and t.waiting_human == true
+        and t.waiting_kind == "budget"
+      then
+        if t.budget_blocked_run ~= nil or t.needs_reverify == true then
+          -- Keep status="waiting" (non-pending) with waiting_human=false so daemon resumes
+          -- the exact blocked step (or re-verifies after a plan update) without restarting coding.
+          t.status = "waiting"
+        elseif t.status == "waiting" then
+          t.status = "pending"
+        end
+        state.clear_waiting(st, tid)
+        resumed[#resumed + 1] = tid
+      end
+    end
+    if st.waiting_human and st.waiting_kind == "budget" then
+      state.clear_waiting(st)
+    end
+
+    local eff_inv = add_inv > 0 and (add_inv + (tonumber(st.budget_bonus.invocations) or 0)) or 0
+    local eff_sec = add_sec > 0 and (add_sec + (tonumber(st.budget_bonus.seconds) or 0)) or 0
+    state.record_event(
+      st,
+      "extend_budget",
+      string.format("extended budget (+%d invocations, +%ds active runtime -> %d/%ds)", add_inv, add_sec, eff_inv, eff_sec),
+      { budget_bonus = util.deepcopy(st.budget_bonus), resumed = resumed }
+    )
+    must(save_control(rdir, st))
+    return {
+      ok = true,
+      action = "extend_budget",
+      budget_bonus = st.budget_bonus,
+      effective_max_invocations = eff_inv,
+      effective_max_run_seconds = eff_sec,
+      resumed = resumed,
+    }
 
   elseif action == "pause_conductor" then
     local cprof = st.overrides.discuss or (cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
@@ -1108,6 +1346,16 @@ elseif cmd == "resolve" then
 
   elseif action == "abort" then
     st.stage = "aborted"
+    st.budget_blocked_run = nil
+    for _, tid in ipairs(st.task_order or {}) do
+      if st.tasks[tid] then
+        st.tasks[tid].budget_blocked_run = nil
+        st.tasks[tid].needs_reverify = nil
+        st.tasks[tid].pending_rework_context = nil
+        st.tasks[tid].current_brief_context = nil
+        st.tasks[tid].current_brief_round = nil
+      end
+    end
     state.clear_waiting(st)
     state.record_event(st, "abort", "run aborted by human")
     must(save_control(rdir, st))

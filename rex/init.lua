@@ -493,6 +493,11 @@ local function do_wf_resolve_gate(_ctx, args)
       { id = "resume_conductor", title = "Resume Conductor (quota recovered)", subtitle = "Write consolidated worker report & process queued subtasks", icon = "star" },
       { id = "abort", title = "Abort run", icon = "clock" },
     }
+  elseif st.waiting_kind == "budget" then
+    items = {
+      { id = "extend_budget", title = "Extend budget (+1x invocations & active runtime)", subtitle = "Add another full quota and continue the blocked step", icon = "star" },
+      { id = "abort", title = "Abort run", icon = "clock" },
+    }
   else
     items = {
       { id = "retry", title = "Retry headless (resume/fresh)", icon = "terminal" },
@@ -500,6 +505,7 @@ local function do_wf_resolve_gate(_ctx, args)
       { id = "fallback", title = "Switch worker profile / use fallback", icon = "gear" },
       { id = "skip", title = "Skip waiting task & continue", icon = "tag" },
       { id = "unfreeze", title = "Unfreeze dispatch (after CR)", icon = "branch" },
+      { id = "extend_budget", title = "Extend budget (+1x invocations & active runtime)", subtitle = "Add another full quota and resume blocked step", icon = "plus" },
       { id = "pause_conductor", title = "Pause: Conductor Quota Exhausted", subtitle = "Stop new dispatches, let active workers finish & lock conductor switch", icon = "clock" },
       { id = "abort", title = "Abort run", icon = "clock" },
     }
@@ -706,6 +712,21 @@ local function do_wf_gate_alert(ctx, args)
     items[#items + 1] = { id = "cleanup", title = "清理临时工作目录 (~/aiw / ~/.aiworkflow)…", icon = "tag" }
     items[#items + 1] = { id = "jump", title = "跳转到该项目工作区", icon = "terminal" }
     items[#items + 1] = { id = "later", title = "知道了（保留现场）", icon = "clock" }
+  elseif st.waiting_kind == "budget" then
+    title = string.format("⚠ %s · 运行预算已达上限: %s", tostring(st.run_id), tostring(st.waiting_reason or "budget exceeded"))
+    items[#items + 1] = {
+      id = "extend_budget",
+      title = "追加一份运行预算（次数与活跃时长各 +1x）并继续当前步骤",
+      subtitle = "不退回写码，直接继续被拦下的阶段",
+      icon = "star",
+    }
+    items[#items + 1] = {
+      id = "resolve_gate",
+      title = "打开完整闸门菜单（追加预算 / 终止）…",
+      icon = "gear",
+    }
+    items[#items + 1] = { id = "jump", title = "跳转到该项目工作区查看现场", icon = "terminal" }
+    items[#items + 1] = { id = "later", title = "稍后处理", icon = "clock" }
   else
     title = string.format("⚠ %s · 需你拍板 [%s]: %s", tostring(st.run_id), tostring(st.waiting_kind or "gate"), tostring(st.waiting_reason or "请选择处理动作"))
     local cur_cond = (st.overrides and st.overrides.discuss) or (cfg.roles and cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
@@ -734,6 +755,8 @@ local function do_wf_gate_alert(ctx, args)
     return { ok = true, jumped = true }
   elseif choice == "resume_conductor" then
     return run_wf({ cmd = "resolve", repo_root = REPO_ROOT, run_dir = rdir, action = "resume_conductor" }, false)
+  elseif choice == "extend_budget" then
+    return run_wf({ cmd = "resolve", repo_root = REPO_ROOT, run_dir = rdir, action = "extend_budget" }, false)
   elseif choice == "cleanup" then
     return prompt_cleanup_for_run(rdir, st)
   elseif choice == "reopen_discuss" then

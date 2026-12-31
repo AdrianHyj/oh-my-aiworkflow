@@ -190,7 +190,7 @@ function M.capture_and_build_bundle(cfg, rdir, st, old_profile, new_profile, old
     doc[#doc + 1] = ""
     doc[#doc + 1] = string.format("## 2. 当前等待人工/指挥处理的闸门 (`%s`)", tostring(st.waiting_kind))
     doc[#doc + 1] = "- 原因: " .. tostring(st.waiting_reason)
-    doc[#doc + 1] = "- 可用动作: `wf resolve run_dir=" .. rdir .. " action=retry|escalate|fallback|skip|unfreeze|abort`"
+    doc[#doc + 1] = "- 可用动作: `wf resolve run_dir=" .. rdir .. " action=retry|escalate|fallback|skip|unfreeze|extend_budget|abort`"
   end
 
   doc[#doc + 1] = ""
@@ -797,6 +797,9 @@ function M.notify_conductor_if_needed(cfg, rdir, st)
   else
     local tdir_hint = waiting_tid and state.task_dir(rdir, waiting_tid) or rdir
     local rnd = tostring((waiting_task and waiting_task.round) or 1)
+    local resolve_hint = (st.waiting_kind == "budget")
+      and ("- 恢复执行命令: `wf resolve run_dir=" .. rdir .. " action=extend_budget`（追加一份原额度并继续被拦下的步骤，或 `abort` 终止）")
+      or ("- 恢复执行命令: `wf resolve run_dir=" .. rdir .. " action=unfreeze`（或 `extend_budget` / `retry` / `fallback profile=<name>` / `skip` / `escalate` / `abort`）")
     util.atomic_write(brief_path, table.concat({
       string.format("# 编排器自动汇报 · 子任务 %s (第 %s 轮) 暂停于闸门 [%s]", tostring(waiting_tid or "当前需求"), rnd, tostring(st.waiting_kind or "gate")),
       "",
@@ -804,7 +807,7 @@ function M.notify_conductor_if_needed(cfg, rdir, st)
       "- 状态文件: `" .. state.state_path(rdir) .. "`",
       "- 任务产物目录: `" .. tdir_hint .. "`（含 `review-" .. rnd .. ".json`、`triage-" .. rnd .. ".json`、`test-" .. rnd .. ".log`）",
       "- Spec / Plan 路径: `" .. rdir .. "/01-spec.md`、`" .. rdir .. "/02-plan.json`",
-      "- 恢复执行命令: `wf resolve run_dir=" .. rdir .. " action=unfreeze`（或 `retry` / `fallback profile=<name>` / `skip` / `escalate` / `abort`）",
+      resolve_hint,
       "",
       "请立即只读检查上述产物，用简洁直白的中文向用户汇报进度与卡点，给出清晰的 A / B 可选方案（标出推荐项）请用户直接回复拍板；用户回复后由你直接代为修改 Spec/Plan（如需）并执行 `wf resolve` 恢复流水线，勿让用户自己敲命令。",
     }, "\n") .. "\n")

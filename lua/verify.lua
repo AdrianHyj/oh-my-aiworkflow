@@ -79,6 +79,48 @@ function M.collect_diff_and_scope(wt_dir, diff_path, task, cfg, opts)
   }
 end
 
+-- Extract worker-reported `NEEDS_SPEC_CHANGE:` lines from result-N.md.
+-- Only matches lines that start with `NEEDS_SPEC_CHANGE:` (optional leading horizontal whitespace)
+-- and have a non-empty reason that is not a negative/empty placeholder ("无", "none", etc.).
+function M.extract_spec_change_notice(text)
+  if type(text) ~= "string" or text == "" then return nil end
+  local notices = {}
+  for _, line in ipairs(util.split_lines(text)) do
+    local rest = line:match("^[ \t]*NEEDS_SPEC_CHANGE:[ \t]*(.*)$")
+    if rest ~= nil then
+      local body = util.trim(rest)
+      local check = util.trim((body:gsub("[%.。]+$", "")))
+      local low = check:lower()
+      if check ~= ""
+        and check ~= "无"
+        and low ~= "none"
+        and low ~= "n/a"
+        and low ~= "null"
+        and low ~= "-"
+        and low ~= "--"
+      then
+        notices[#notices + 1] = body
+      end
+    end
+  end
+  if #notices == 0 then return nil end
+  return table.concat(notices, "\n")
+end
+
+function M.read_spec_change_notice(result_path)
+  if type(result_path) ~= "string" or result_path == "" then
+    return nil, "invalid result path"
+  end
+  if not util.file_exists(result_path) then
+    return nil, "result file missing: " .. result_path
+  end
+  local raw, rerr = util.read_file(result_path)
+  if not raw then
+    return nil, "failed to read result file " .. result_path .. ": " .. tostring(rerr)
+  end
+  return M.extract_spec_change_notice(raw), nil
+end
+
 -- Record a failure signature on a task and decide whether thrashing breaker tripped.
 -- If the same normalized error signature repeats `thrash_repeat_limit` times consecutively,
 -- stop burning rounds and escalate early!

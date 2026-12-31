@@ -284,7 +284,9 @@ function M.candidate_tree(wt_dir, base_sha, index_path, opts)
   os.remove(idx_path)
   os.remove(idx_path .. ".lock")
   if util.file_exists(src_index) then
-    local cp_r = rex.exec({ "cp", "--", src_index, idx_path })
+    -- Preserve mtime (-p) so Git's racy-git check still catches same-second,
+    -- same-length in-place edits made before copying the index across a second boundary.
+    local cp_r = rex.exec({ "cp", "-p", "--", src_index, idx_path })
     if not cp_r or not cp_r.ok then
       cleanup_index()
       return nil, "failed to copy git index: " .. util.trim((cp_r and cp_r.stderr) or "")
