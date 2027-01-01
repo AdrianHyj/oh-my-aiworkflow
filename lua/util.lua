@@ -322,8 +322,128 @@ function M.read_json(path)
   return rex.json.decode(raw)
 end
 
-function M.write_json(path, val, indent)
-  local encoded, err = rex.json.encode(val, { indent = indent ~= false })
+local function collect_json_strings(v, out)
+  local tv = type(v)
+  if tv == "string" then
+    out[#out + 1] = v
+  elseif tv == "table" then
+    for k, item in pairs(v) do
+      if type(k) == "string" then out[#out + 1] = k end
+      collect_json_strings(item, out)
+    end
+  end
+end
+
+local function has_substr_in_list(list, needle)
+  for _, s in ipairs(list) do
+    if s:find(needle, 1, true) then return true end
+  end
+  return false
+end
+
+local function make_unique_sentinel(prefix, existing_strings)
+  ensure_seed()
+  for _ = 1, 100 do
+    local tok = string.format("%s_%d_%d__", prefix, math_random(100000, 999999), math_random(100000, 999999))
+    if not has_substr_in_list(existing_strings, tok) then
+      return tok
+    end
+  end
+  return prefix .. "_FALLBACK_9918273645__"
+end
+
+local function split_dot_path(path)
+  local segs = {}
+  for seg in tostring(path):gmatch("[^%.]+") do
+    segs[#segs + 1] = seg
+  end
+  return segs
+end
+
+local function visit_shape_path(node, segs, idx, on_leaf)
+  if type(node) ~= "table" or idx > #segs then return end
+  local seg = segs[idx]
+  if idx == #segs then
+    if seg == "*" then
+      for k in pairs(node) do
+        on_leaf(node, k)
+      end
+    else
+      on_leaf(node, seg)
+    end
+    return
+  end
+  if seg == "*" then
+    for _, child in pairs(node) do
+      if type(child) == "table" then
+        visit_shape_path(child, segs, idx + 1, on_leaf)
+      end
+    end
+  else
+    local child = node[seg]
+    if type(child) == "table" then
+      visit_shape_path(child, segs, idx + 1, on_leaf)
+    end
+  end
+end
+
+-- Encode JSON while preserving empty array (`[]`) and explicit `null` shapes in Lua 5.1.
+-- `shape` is optional: { arrays = { "findings", "tasks.*.depends_on" }, nullable = { "spec_change_reason" } }.
+function M.encode_json(val, indent, shape)
+  if type(val) ~= "table" or type(shape) ~= "table" then
+    return rex.json.encode(val, { indent = indent ~= false })
+  end
+
+  local copy = M.deepcopy(val)
+  local existing_strings = {}
+  collect_json_strings(copy, existing_strings)
+
+  local arr_tok = nil
+  local null_tok = nil
+
+  if type(shape.arrays) == "table" and #shape.arrays > 0 then
+    arr_tok = make_unique_sentinel("__WF_JSON_EMPTY_ARR", existing_strings)
+    existing_strings[#existing_strings + 1] = arr_tok
+    for _, path in ipairs(shape.arrays) do
+      local segs = split_dot_path(path)
+      if #segs > 0 then
+        visit_shape_path(copy, segs, 1, function(tbl, key)
+          local v = tbl[key]
+          if type(v) == "table" and next(v) == nil then
+            tbl[key] = arr_tok
+          end
+        end)
+      end
+    end
+  end
+
+  if type(shape.nullable) == "table" and #shape.nullable > 0 then
+    null_tok = make_unique_sentinel("__WF_JSON_NULL", existing_strings)
+    for _, path in ipairs(shape.nullable) do
+      local segs = split_dot_path(path)
+      if #segs > 0 then
+        visit_shape_path(copy, segs, 1, function(tbl, key)
+          if tbl[key] == nil then
+            tbl[key] = null_tok
+          end
+        end)
+      end
+    end
+  end
+
+  local encoded, err = rex.json.encode(copy, { indent = indent ~= false })
+  if not encoded then return nil, err end
+  if arr_tok then
+    encoded = (encoded:gsub('"' .. arr_tok .. '"', "[]"))
+  end
+  if null_tok then
+    encoded = (encoded:gsub('"' .. null_tok .. '"', "null"))
+  end
+  return encoded
+end
+
+function M.write_json(path, val, indent, shape)
+  local encoded, err = M.encode_json(val, indent, shape)
   if not encoded then return nil, err end
   return M.atomic_write(path, encoded .. "\n")
 end
@@ -379,35 +499,487 @@ function M.fnv1a32(s)
   return string.format("%08x", h)
 end
 
--- Normalize noisy failure text into a stable signature for thrashing detection
+function M.strip_trailing_whitespace(text)
+  if type(text) ~= "string" then return "" end
+  local lines = M.split_lines(text)
+  for i = 1, #lines do
+    lines[i] = (lines[i]:gsub("[ \t\r]+$", ""))
+  end
+  local had_trailing_nl = (#lines > 1 and lines[#lines] == "")
+  while #lines > 1 and lines[#lines] == "" do
+    lines[#lines] = nil
+  end
+  local out = table.concat(lines, "\n")
+  if out ~= "" and had_trailing_nl then
+    out = out .. "\n"
+  end
+  return out
+end
+
+local function strip_ansi(s)
+  if type(s) ~= "string" then return "" end
+  return (s:gsub("\27%[[0-9;?]*[ -/]*[@-~]", ""))
+end
+
+local SOURCE_FILE_EXTS = {
+  lua = true, py = true, pyi = true, pyx = true, rb = true, php = true, pl = true, pm = true,
+  sh = true, bash = true, zsh = true, ksh = true, fish = true, ps1 = true,
+  js = true, mjs = true, cjs = true, jsx = true, ts = true, mts = true, cts = true, tsx = true,
+  vue = true, svelte = true,
+  c = true, h = true, cc = true, cpp = true, cxx = true, hh = true, hpp = true, hxx = true,
+  go = true, rs = true, zig = true, nim = true, swift = true, m = true, mm = true,
+  java = true, kt = true, kts = true, scala = true, groovy = true, cs = true, fs = true,
+  dart = true, ex = true, exs = true, erl = true, hrl = true, hs = true, ml = true, mli = true,
+  clj = true, cljs = true, r = true, jl = true, sql = true,
+  json = true, toml = true, yaml = true, yml = true, xml = true, html = true, css = true, scss = true,
+  md = true, rst = true, proto = true, graphql = true, tf = true,
+}
+
+local function normalize_source_loc(pre, tok)
+  if tok:find("://", 1, true) or tok:sub(1, 2) == "//" then
+    return nil
+  end
+  local base = tok:match("([^/\\]+)$") or tok
+  local ext = base:match("%.([a-z][a-z0-9]*)$")
+  if ext and SOURCE_FILE_EXTS[ext] then
+    return pre .. tok .. ":<line>"
+  end
+  return nil
+end
+
+local function normalize_error_line(raw_line)
+  local norm = M.trim(strip_ansi(raw_line)):lower()
+  if norm == "" then return "" end
+  -- Strip volatile timestamps, hex addresses, tmp suffixes, progress %, durations, and pass/total counts
+  norm = norm:gsub("%d%d%d%d%-%d%d%-%d%d[t ]%d%d:%d%d:%d%d[%w%.:%-]*", "<ts>")
+  norm = norm:gsub("0x%x+", "<hex>")
+  norm = norm:gsub("%.tmp%.%d+%.%d+", ".tmp")
+  -- Progress percentages like [ 42%], (100%), 42.5%
+  norm = norm:gsub("%[%s*%d+%.?%d*%%%s*%]", "")
+  norm = norm:gsub("%(%s*%d+%.?%d*%%%s*%)", "")
+  norm = norm:gsub("%f[%d]%d+%.?%d*%%", "<pct>")
+  -- Pad with spaces for boundary-safe duration, traceback line-number & aggregate count replacements
+  local padded = " " .. norm .. " "
+  padded = padded:gsub("([%s%(%[=,;:])%d+:%d%d:%d%d([%s%)%],;:%.])", "%1<dur>%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+m%s*%d+%.?%d*s([%s%)%],;:%.])", "%1<dur>%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%.?%d*%s*ms([%s%)%],;:%.])", "%1<dur>%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%.?%d*%s*us([%s%)%],;:%.])", "%1<dur>%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%.?%d*%s*ns([%s%)%],;:%.])", "%1<dur>%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%.?%d*%s*sec[onds]*([%s%)%],;:%.])", "%1<dur>%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%.?%d*%s*s([%s%)%],;:%.])", "%1<dur>%2")
+  padded = padded:gsub("<dur>%s*%(<dur>%)", "<dur>")
+  -- Strip volatile traceback file:line(:col) for recognizable source files (never host:port or URLs) and "line N" numbers
+  padded = padded:gsub("([%s%(%[=,;:'\"])([^%s%(%[=,;:'\"]+):%d+:%d+%f[%s%)%],;:'\"%.]", normalize_source_loc)
+  padded = padded:gsub("([%s%(%[=,;:'\"])([^%s%(%[=,;:'\"]+):%d+%f[%s%)%],;:'\"%.]", normalize_source_loc)
+  padded = padded:gsub("([%s%(%[=,;:]line%s+)%d+%f[%s%)%],;:]", "%1<line>")
+  -- Aggregate pass/total/skip/warn/collected/ran counts
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+passed([%s%)%],;:%.])", "%1<n> passed%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+passing([%s%)%],;:%.])", "%1<n> passing%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+total([%s%)%],;:%.])", "%1<n> total%2")
+  padded = padded:gsub("([%s%(%[=,;:])passed%s*[:=]%s*%d+([%s%)%],;:%.])", "%1passed=<n>%2")
+  padded = padded:gsub("([%s%(%[=,;:])total%s*[:=]%s*%d+([%s%)%],;:%.])", "%1total=<n>%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+skipped([%s%)%],;:%.])", "%1<n> skipped%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+ignored([%s%)%],;:%.])", "%1<n> ignored%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+warnings?([%s%)%],;:%.])", "%1<n> warning%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+deselected([%s%)%],;:%.])", "%1<n> deselected%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+xfailed([%s%)%],;:%.])", "%1<n> xfailed%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+xpassed([%s%)%],;:%.])", "%1<n> xpassed%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+filtered%s+out([%s%)%],;:%.])", "%1<n> filtered out%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+measured([%s%)%],;:%.])", "%1<n> measured%2")
+  padded = padded:gsub("([%s%(%[=,;:])ran%s+%d+%s+tests?([%s%)%],;:%.])", "%1ran <n> tests%2")
+  padded = padded:gsub("([%s%(%[=,;:])collected%s+%d+%s+items?([%s%)%],;:%.])", "%1collected <n> items%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+/%d+%s+passed([%s%)%],;:%.])", "%1<n>/<n> passed%2")
+  padded = padded:gsub("([%s%(%[=,;:])%d+%s+of%s+%d+([%s%)%],;:%.])", "%1<n> of <n>%2")
+  norm = M.trim(padded:gsub("%s+", " "))
+  return norm:sub(1, 200)
+end
+
+local function normalize_summary_line(core)
+  local norm = normalize_error_line(core)
+  if norm == "" then return "" end
+  local s = " " .. norm .. " "
+  -- Strip optional non-failure statistical clauses (passed/passing/skipped/ignored/warnings/
+  -- deselected/xfailed/xpassed/filtered out/measured/total/ran/collected/pending/todo/ok/succeeded)
+  -- together with adjacent commas/semicolons so 0-passed vs non-zero-passed summaries hash identically.
+  local drop_patterns = {
+    "<n>/<n>%s+passed",
+    "<n>%s+of%s+<n>",
+    "<n>%s+passed",
+    "<n>%s+passing",
+    "<n>%s+skipped",
+    "<n>%s+ignored",
+    "<n>%s+warnings?",
+    "<n>%s+deselected",
+    "<n>%s+xfailed",
+    "<n>%s+xpassed",
+    "<n>%s+filtered%s+out",
+    "<n>%s+measured",
+    "<n>%s+total",
+    "passed=<n>",
+    "total=<n>",
+    "ran%s+<n>%s+tests?",
+    "collected%s+<n>%s+items?",
+    "%d+%s+pending",
+    "%d+%s+todo",
+    "%d+%s+ok",
+    "%d+%s+succeeded",
+    "skipped%s*[:=]%s*%d+",
+    "ignored%s*[:=]%s*%d+",
+    "warnings?%s*[:=]%s*%d+",
+    "pending%s*[:=]%s*%d+",
+  }
+  for _, pat in ipairs(drop_patterns) do
+    s = s:gsub("[,;]%s*" .. pat .. "%f[%s%),;%.]", "")
+    s = s:gsub("([%s%(%.:])" .. pat .. "%s*[,;]", "%1")
+    s = s:gsub("([%s%(%.:])" .. pat .. "%f[%s%),;%.]", "%1")
+  end
+  s = s:gsub("([%.:])%s*[,;]+", "%1 ")
+  s = s:gsub("[,;]%s*[,;]+", ",")
+  s = s:gsub("[,;]%s+(finished%s+in%s+<dur>)", " %1")
+  s = s:gsub("[,;]%s+(in%s+<dur>)", " %1")
+  s = s:gsub("^%s*[,;]+%s*", "")
+  s = s:gsub("%s*[,;]+%s*$", "")
+  s = M.trim(s:gsub("%s+", " "))
+  if s == "" or s == "<dur>" or s == "(<dur>)" or s == "in <dur>" or s == "finished in <dur>" then
+    return ""
+  end
+  return s
+end
+
+local function is_banner_line(low)
+  if low:match("^[=%-%*_%s]+$") then return true end
+  -- Decorative banner like "=== FAILURES ===" or "=== short test summary info ===" (no digits/paths/colons)
+  if low:match("^[=%-%*_]+%s*[a-z%s]+%s*[=%-%*_]+$") then
+    return true
+  end
+  return false
+end
+
+local function extract_go_fail_pkg(t)
+  -- Go package failure summary lines:
+  --   FAIL	example.com/app/pkg/auth	0.015s
+  --   FAIL	example.com/app/pkg/auth	0.015s	coverage: 45.2% of statements
+  --   FAIL	example.com/app/pkg/auth	1m2.3s
+  --   FAIL	example.com/app/pkg/auth	(cached)
+  local pkg, rest = t:match("^FAIL%s+(%S+)%s+(.+)$")
+  if not pkg or not rest then return nil end
+  local rlow = M.trim(rest):lower()
+  if rlow:match("^%d+%.?%d*[mun]?s$")
+    or rlow:match("^%d+%.?%d*[mun]?s%s+coverage:")
+    or rlow:match("^%d+m%s*%d+%.?%d*s$")
+    or rlow:match("^%d+m%s*%d+%.?%d*s%s+coverage:")
+    or rlow == "(cached)" then
+    return pkg
+  end
+  return nil
+end
+
+local function is_summary_line(low)
+  local core = M.trim(low:gsub("^[=%-%*_]+", ""):gsub("[=%-%*_]+$", ""))
+  if core == "" then return false end
+  if core:match("^summary:") then return true end
+  if core:match("^test result:") then return true end
+  if core:match("^tests?:%s*%d+") or core:match("^test suites?:%s*%d+") then return true end
+  if core:match("^ran%s+%d+%s+tests?") or core:match("^collected%s+%d+%s+items?") then return true end
+  -- Go package summary lines (`FAIL\t<pkg>\t0.123s`, `FAIL\t<pkg>\t(cached)`, standalone `FAIL`)
+  if core:match("^fail%s+%S+%s+%d+%.?%d*[mun]?s$")
+    or core:match("^fail%s+%S+%s+%d+%.?%d*[mun]?s%s+coverage:")
+    or core:match("^fail%s+%S+%s+%d+m%s*%d+%.?%d*s$")
+    or core:match("^fail%s+%S+%s+%(cached%)$")
+    or core == "fail" then
+    return true
+  end
+  if core:match("^%d+%s+failed%f[%W]")
+    or core:match("^%d+%s+failing%f[%W]")
+    or core:match("^%d+%s+passed%f[%W]")
+    or core:match("^%d+%s+passing%f[%W]")
+    or core:match("^%d+%s+errors?%f[%W]")
+    or core:match("^%d+%s+%a+.-,%s*%d+%s+passed%f[%W]")
+    or core:match("^%d+%s+%a+.-;%s*%d+%s+passed%f[%W]")
+    or core:match("^%d+%s+%a+.-,%s*%d+%s+failed%f[%W]") then
+    return true
+  end
+  return false
+end
+
+local PYTEST_PASS_STATUS = {
+  passed = true,
+  skipped = true,
+  xfail = true,
+  xfailed = true,
+  xpass = true,
+  xpassed = true,
+}
+
+local PYTEST_FAIL_STATUS = {
+  failed = true,
+  error = true,
+}
+
+local function is_pytest_nodeid(id)
+  if type(id) ~= "string" or id == "" then return false end
+  local left, right = id:match("^(.-)::(.+)$")
+  if left and right and left ~= "" and right ~= "" then
+    -- Pytest nodeids always have a file/module path (containing `.`, `/`, or `\`) before `::`
+    if left:find(".", 1, true) or left:find("/", 1, true) or left:find("\\", 1, true) then
+      return true
+    end
+    return false
+  end
+  -- File-level pytest summary entry like `FAILED tests/test_mod.py`
+  if id:match("^%S+%.py$") then
+    return true
+  end
+  return false
+end
+
+local function split_pytest_summary_reason(body)
+  local depth = 0
+  local i = 1
+  local n = #body
+  while i <= n do
+    local ch = body:sub(i, i)
+    if ch == "[" then
+      depth = depth + 1
+    elseif ch == "]" and depth > 0 then
+      depth = depth - 1
+    elseif depth == 0 and body:sub(i, i + 2) == " - " then
+      return M.trim(body:sub(1, i - 1)), M.trim(body:sub(i + 3))
+    end
+    i = i + 1
+  end
+  return M.trim(body), nil
+end
+
+-- Parse pytest verbose nodeid lines (allowing spaces/brackets/colons inside parameterized IDs):
+--   tests/test_error.py::test_input[bad value] PASSED [ 42%]
+--   tests/test_error.py::test_delay[1s] FAILED [ 10%]
+--   tests/test_error.py::test_skip[has space] SKIPPED (reason) [ 42%]
+-- Returns kind ("pass"|"fail"), canonical_id (verbatim), status_lower; or nil.
+local function parse_pytest_verbose_line(t)
+  if not t:find("::", 1, true) then return nil end
+  -- Strip optional trailing pytest progress percentage `[ 42%]`
+  local body = t:gsub("%s*%[%s*%d+%.?%d*%%%s*%]$", "")
+  local node_id, status = body:match("^(.-)%s+(%u+)$")
+  if node_id and status then
+    local sl = status:lower()
+    local trimmed_id = M.trim(node_id)
+    if (PYTEST_PASS_STATUS[sl] or PYTEST_FAIL_STATUS[sl]) and is_pytest_nodeid(trimmed_id) then
+      return PYTEST_PASS_STATUS[sl] and "pass" or "fail", trimmed_id, sl
+    end
+  end
+  local node_id2, status2 = body:match("^(.-)%s+(%u+)%s*%b()$")
+  if node_id2 and status2 then
+    local sl2 = status2:lower()
+    local trimmed_id2 = M.trim(node_id2)
+    if PYTEST_PASS_STATUS[sl2] and is_pytest_nodeid(trimmed_id2) then
+      return "pass", trimmed_id2, sl2
+    end
+  end
+  return nil
+end
+
+-- Classify a trimmed ANSI-free test output line into:
+--   "pass"                         -> non-failing test output (ignored)
+--   "fail", canonical_id, detail   -> failing test case with verbatim canonical ID + optional detail
+--   nil                            -> regular line
+local function classify_test_case_line(t, low)
+  -- 1. Pytest short-summary failure lines (exact uppercase prefix + valid pytest nodeid)
+  local py_failed_rest = t:match("^FAILED%s+(.+)$")
+  if py_failed_rest then
+    local id, detail = split_pytest_summary_reason(py_failed_rest)
+    if is_pytest_nodeid(id) then
+      return "fail", "pytest-failed:" .. id, detail
+    end
+  end
+  local py_err_col = t:match("^ERROR%s+collecting%s+(.+)$")
+  if py_err_col then
+    return "fail", "pytest-error:collecting:" .. M.trim(py_err_col), nil
+  end
+  local py_err_rest = t:match("^ERROR%s+(.+)$")
+  if py_err_rest then
+    local id, detail = split_pytest_summary_reason(py_err_rest)
+    if is_pytest_nodeid(id) then
+      return "fail", "pytest-error:" .. id, detail
+    end
+  end
+
+  -- 2. Pytest short-summary passing/skipped/xfail lines (exact uppercase prefix)
+  if t:match("^PASSED%s+")
+    or t:match("^SKIPPED%s+")
+    or t:match("^XFAIL%s+")
+    or t:match("^XFAILED%s+")
+    or t:match("^XPASS%s+")
+    or t:match("^XPASSED%s+") then
+    return "pass"
+  end
+
+  -- 3. Pytest verbose nodeid lines (handles spaces inside `[param]` IDs)
+  local pv_kind, pv_id, pv_status = parse_pytest_verbose_line(t)
+  if pv_kind == "pass" then
+    return "pass"
+  elseif pv_kind == "fail" then
+    return "fail", "pytest-" .. pv_status .. ":" .. pv_id, nil
+  end
+
+  -- 4. Pytest compact dot-progress lines like `tests/test_foo.py ..F. [ 40%]`
+  if low:match("^%S+%s+[%.sxfep]+%s*%[%s*%d+%.?%d*%%%s*%]$") then
+    return "pass"
+  end
+
+  -- 5. Repo PASS / FAIL format (`PASS  <name>` / `FAIL  <name> -> <detail>`)
+  if t:match("^PASS  +") or t == "PASS" then
+    return "pass"
+  end
+  local repo_left, repo_right = t:match("^FAIL  +(.-)%s+%->%s+(.+)$")
+  if repo_left and M.trim(repo_left) ~= "" then
+    return "fail", "fail:" .. M.trim(repo_left), M.trim(repo_right)
+  end
+
+  -- 6. Go test format (`--- PASS:`, `--- FAIL: TestName (0.01s)`, `ok <pkg> <dur>`, `? <pkg> [no test files]`)
+  if t:match("^%-%-%-%s+PASS:")
+    or low:match("^ok%s+%S+%s+%d+%.?%d*[mun]?s%f[%W]")
+    or low:match("^ok%s+%S+%s+%d+m%s*%d+%.?%d*s%f[%W]")
+    or low:match("^ok%s+%S+%s+%(cached%)")
+    or low:match("^%?%s+%S+%s+%[no test files%]") then
+    return "pass"
+  end
+  local go_fail = t:match("^%-%-%-%s+FAIL:%s*(.+)$")
+  if go_fail then
+    local go_id = M.trim((go_fail:gsub("%s*%(%d+m%s*%d+%.?%d*s%)%s*$", ""):gsub("%s*%(%d+%.?%d*[mun]?s%)%s*$", "")))
+    if go_id ~= "" then
+      return "fail", "go-fail:" .. go_id, nil
+    end
+  end
+
+  -- 7. TAP format (`ok 1 ...` / `not ok 1 - ...`)
+  if low:match("^ok%s+%d+") then
+    return "pass"
+  end
+  local tap_rest = t:match("^[Nn][Oo][Tt]%s+[Oo][Kk]%s+%d+%s*%-?%s*(.+)$")
+  if tap_rest and M.trim(tap_rest) ~= "" then
+    return "fail", "tap-fail:" .. M.trim(tap_rest), nil
+  end
+
+  -- 8. Rust/Cargo format (`test foo ... ok` / `test foo ... ignored` / `test foo ... FAILED`)
+  if low:match("^test%s+.+%s+%.%.%.%s+ok%f[%W]") or low:match("^test%s+.+%s+%.%.%.%s+ignored%f[%W]") then
+    return "pass"
+  end
+  local cargo_fail = t:match("^test%s+(.+)%s+%.%.%.%s+FAILED%f[%W]")
+  if cargo_fail then
+    return "fail", "cargo-fail:" .. M.trim(cargo_fail), nil
+  end
+
+  return nil
+end
+
+-- Normalize noisy failure text into a stable signature for thrashing detection.
+-- Immune to pass/total counts, durations, progress percentages, timestamps, hex addresses,
+-- traceback line shifts, and failure output ordering; preserves full case-sensitive parameterized failing test IDs.
 function M.error_signature(text)
   if type(text) ~= "string" then return "empty" end
   local lines = M.split_lines(text)
-  local kept = {}
+  local test_case_ids = {}
+  local pending_go_fails = {}
+  local detail_lines = {}
+  local summary_lines = {}
+  local seen_ids = {}
+  local seen_details = {}
+  local seen_summaries = {}
+
+  local function add_test_case_id(id)
+    if id and id ~= "" and not seen_ids[id] then
+      seen_ids[id] = true
+      test_case_ids[#test_case_ids + 1] = id
+    end
+  end
+
+  local function flush_pending_go_fails(pkg)
+    if #pending_go_fails == 0 then return end
+    for _, go_name in ipairs(pending_go_fails) do
+      if pkg and pkg ~= "" then
+        add_test_case_id("go-fail:" .. pkg .. "::" .. go_name)
+      else
+        add_test_case_id("go-fail:" .. go_name)
+      end
+    end
+    pending_go_fails = {}
+  end
+
+  local function add_detail(raw_detail)
+    local norm = normalize_error_line(raw_detail)
+    if norm ~= "" and not seen_details[norm] then
+      seen_details[norm] = true
+      detail_lines[#detail_lines + 1] = norm
+    end
+  end
+
   for _, line in ipairs(lines) do
-    local t = M.trim(line)
+    local t = M.trim(strip_ansi(line))
     if t ~= "" then
       local low = t:lower()
-      if low:find("error") or low:find("fail") or low:find("assert")
-        or low:find("exception") or low:find("conflict") or low:find("traceback")
-        or low:find("expected") or low:find("panic") then
-        -- Strip volatile numbers/timestamps/hex addresses/tmp suffixes
-        local norm = low
-        norm = norm:gsub("%d%d%d%d%-%d%d%-%d%d[t ]%d%d:%d%d:%d%d[%w%.:%-]*", "<ts>")
-        norm = norm:gsub("0x%x+", "<hex>")
-        norm = norm:gsub("%d+%.?%d*m?s", "<dur>")
-        norm = norm:gsub("%.tmp%.%d+%.%d+", ".tmp")
-        norm = norm:gsub("%s+", " ")
-        kept[#kept + 1] = norm:sub(1, 200)
-        if #kept >= 8 then break end
+      if not is_banner_line(low) then
+        -- Classify explicit test-case pass/fail lines BEFORE aggregate summary lines so
+        -- failure details containing summary-like text (e.g. `1 failed, 2 passed`) are never dropped.
+        local tc_kind, tc_id, tc_detail = classify_test_case_line(t, low)
+        if tc_kind == "fail" and tc_id and tc_id ~= "" then
+          if M.starts_with(tc_id, "go-fail:") then
+            pending_go_fails[#pending_go_fails + 1] = tc_id:sub(9)
+          else
+            add_test_case_id(tc_id)
+          end
+          if tc_detail and tc_detail ~= "" then
+            add_detail(tc_detail)
+          end
+        elseif tc_kind == "pass" then
+          -- A Go package-level pass/no-test boundary ends any orphaned pending Go failures
+          if #pending_go_fails > 0 and (low:match("^ok%s+%S+") or low:match("^%?%s+%S+%s+%[no test files%]")) then
+            flush_pending_go_fails(nil)
+          end
+        elseif is_summary_line(low) then
+          local go_pkg = extract_go_fail_pkg(t)
+          if go_pkg and #pending_go_fails > 0 then
+            flush_pending_go_fails(go_pkg)
+          end
+          local core = M.trim(low:gsub("^[=%-%*_]+", ""):gsub("[=%-%*_]+$", ""))
+          local norm = normalize_summary_line(core)
+          if norm ~= "" and not seen_summaries[norm] then
+            seen_summaries[norm] = true
+            summary_lines[#summary_lines + 1] = norm
+          end
+        elseif low:find("error") or low:find("fail") or low:find("assert")
+          or low:find("exception") or low:find("conflict") or low:find("traceback")
+          or low:find("expected") or low:find("panic") or low:find("did not raise") then
+          add_detail(t)
+        end
       end
     end
   end
-  if #kept == 0 then
+
+  flush_pending_go_fails(nil)
+
+  table.sort(test_case_ids)
+  table.sort(detail_lines)
+  table.sort(summary_lines)
+
+  -- When canonical failing test case IDs are identified, hash ONLY the deduplicated sorted IDs
+  -- so volatile traceback line-number shifts or surrounding failure noise cannot defeat thrashing detection.
+  local kept = {}
+  if #test_case_ids > 0 then
+    for _, id in ipairs(test_case_ids) do
+      kept[#kept + 1] = "ID:" .. id
+    end
+  elseif #detail_lines > 0 then
+    for _, l in ipairs(detail_lines) do
+      kept[#kept + 1] = "DETAIL:" .. l
+    end
+  elseif #summary_lines > 0 then
+    kept = summary_lines
+  else
     local tail = {}
     for i = math.max(1, #lines - 5), #lines do
-      local t = M.trim(lines[i])
-      if t ~= "" then tail[#tail + 1] = t:lower():gsub("%s+", " "):sub(1, 200) end
+      local norm = normalize_error_line(lines[i])
+      if norm ~= "" then tail[#tail + 1] = norm end
     end
     kept = tail
   end

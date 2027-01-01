@@ -23,13 +23,39 @@ wf
 
 （无全局快捷键绑定；也可运行 `wf review-plan`、`wf start`、`wf reopen`、`wf new ... reuse_discuss=true`、`wf plan`、`wf board`、`wf status` 或通过 Rex 命令面板搜索 `Workflow`。）
 
-## 安装与测试
+## 安装
 
 ```sh
 ./install.sh --dry-run                 # 预览安装路径
 ./install.sh && rex config reload      # 安装 loader 与 ~/.local/bin/wf 并重载
-
-rex do tests/run_tests.lua             # 15 项单元与集成测试
-rex do tests/run_e2e.lua               # 基础全链路 E2E 测试
-rex do tests/run_gates_e2e.lua         # 16 项闸门、移交 ACK/回滚、开工前零记忆方案难度评审、超额卡停、零沉默唤醒与窗口恢复 E2E 测试
 ```
+
+## 测试
+
+日常回归在当前仓库或 worktree 根目录运行 **121 项离线测试**，其中一项检查 `lua/`、`rex/` 和 `tests/` 中所有 Lua 文件的语法，并在结束后校验运行期间未向真实 Rex 服务泄漏任何新会话。入口使用 Rex 的 Lua 环境，测试通过临时目录、假模型程序和桩函数隔离真实会话与模型调用。
+
+```sh
+rex do "$PWD/tests/run_tests.lua"
+```
+
+`tests/run_e2e.lua`（1 项）和 `tests/run_gates_e2e.lua`（16 项）使用假模型，在真实 Rex 服务上创建测试会话和窗格。两个入口默认在产生副作用前拒绝运行。仅在专用的独立 Rex 服务上，从待测 worktree 根目录按需启用。
+
+```sh
+WF_ALLOW_LIVE_REX=1 rex do "$PWD/tests/run_e2e.lua"
+WF_ALLOW_LIVE_REX=1 rex do "$PWD/tests/run_gates_e2e.lua"
+```
+
+## 验收与交付
+
+任务测试（`accept_cmd`）用于送审和合回前的校验。任务结束后，编排器在需求分支上执行项目的全量测试（`test_cmd`），再归档 `03-summary.md`。交付要求至少完成一个任务，所有任务均已完成或跳过，且没有在跑的调用、人工接管、派发冻结或指挥暂停。跳过任务、全量验收失败或缺少有效汇总需要用户确认。未配置全量测试会记入告警和汇总。验收后需求分支如有 `docs_dir` 以外的改动，须重新验收。
+
+- `acceptance_failed` 处理全量测试失败、超时或项目配置错误。若工作树分支校验失败，先修复再用 `retry`。
+- `summary_failed` 表示汇总生成或归档经自动重试后仍失败，或交付检查发现汇总无效。
+- `partial_delivery` 表示至少完成一个任务，其余任务中有跳过项。`nothing_delivered` 表示没有任务完成，只提供 `retry` 和 `abort`。
+- 闸门允许接受现状时，执行 `wf resolve run_dir="<运行目录>" action=accept`，确认会写入状态和可归档的汇总。也可用 `retry` 重跑对应步骤或用 `abort` 终止。
+
+自动推回由 `auto_push_back_on_complete` 控制，自动关工人窗口由 `auto_close_finished_workers` 控制。关闭自动推回后，可在满足交付条件时执行 `wf push-back run_dir="<运行目录>"`，或从菜单选择 **Accept & Push Branch Back…**。
+
+时间预算 `max_run_seconds` 按模型调用和测试的实际运行时间累计（`state.json` 的 `busy_seconds`），讨论、等人和守护进程停止的时间都排除在外。触发 `budget` 闸门时，执行 `wf resolve run_dir="<运行目录>" action=extend_budget`，为设有上限的调用次数和时间各追加一份原额度，继续被拦下的步骤。默认 `max_rounds = 3` 指每个任务自动流程中的 3 次写码机会，即首次实现加最多 2 次返工。
+
+第 1 批之外的发现留待第 2–5 批处理，范围见 [PRD 的批次边界](docs/PRD.md#批次边界)。

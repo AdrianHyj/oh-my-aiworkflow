@@ -6,8 +6,9 @@ if script_path:sub(1, 1) == "@" then script_path = script_path:sub(2) end
 local tests_dir = script_path:match("^(.*)/[^/]+$") or "."
 local REPO_ROOT = tests_dir:match("^(.*)/[^/]+$") or tests_dir
 
-package.path = REPO_ROOT .. "/lua/?.lua;" .. package.path
+package.path = REPO_ROOT .. "/lua/?.lua;" .. REPO_ROOT .. "/tests/lib/?.lua;" .. package.path
 
+local H = require("harness")
 local util = require("util")
 local config = require("config")
 local state = require("state")
@@ -17,37 +18,33 @@ local agent = require("agent")
 local verify = require("verify")
 local board = require("board")
 local stream_view = require("stream_view")
+local rexc = require("rex_compat")
 
-local passed = 0
-local failed = 0
-local errors = {}
-
-local function test(name, fn)
-  local ok, err = pcall(fn)
-  if ok then
-    passed = passed + 1
-    print("PASS  " .. name)
-  else
-    failed = failed + 1
-    errors[#errors + 1] = name .. ": " .. tostring(err)
-    print("FAIL  " .. name .. " -> " .. tostring(err))
+local function capture_live_session_set()
+  local ok, res = pcall(rexc.list_sessions)
+  if not ok or type(res) ~= "table" or type(res.sessions) ~= "table" then
+    return nil
   end
+  local map = {}
+  for _, s in ipairs(res.sessions) do
+    if type(s) == "table" and type(s.session_id) == "string" and s.session_id ~= "" then
+      map[s.session_id] = tostring(s.label or "")
+    end
+  end
+  return map
 end
 
-local function assert_eq(a, b, msg)
-  if a ~= b then
-    error(string.format("%s: expected %s, got %s", msg or "assert_eq", tostring(b), tostring(a)), 2)
-  end
+local live_sessions_before = capture_live_session_set()
+
+if rex.args and rex.args.only then
+  H.set_filter(rex.args.only)
 end
 
-local function assert_true(v, msg)
-  if not v then
-    error(msg or "expected truthy value", 2)
-  end
-end
+local test = H.test
+local assert_eq = H.assert_eq
+local assert_true = H.assert_true
 
-local tmp_root = "/Users/adrian/.gemini/antigravity-cli/brain/dac8dcdc-f7c1-4d2a-948e-8baf8cfd9653/scratch/wf-v2-tests-" .. tostring(os.time())
-util.mkdir_p(tmp_root)
+local tmp_root = H.tmpdir("wf-v2-tests")
 
 local cfg, cerr = config.load_models(REPO_ROOT)
 assert_true(cfg ~= nil, "load_models failed: " .. tostring(cerr))
@@ -239,10 +236,12 @@ test("agent supports dynamic role switching, fallback, quota detection, and veri
   assert_true(util.contains(x_argv, "workspace-write"), "codex write sandbox")
 
   -- Output session ID parsing
-  local parsed_x = agent.parse_output("codex", '{"type":"thread.started","thread_id":"thr-123"}\n{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}')
+  local parsed_x = agent.parse_output("codex", '{"type":"thread.started","thread_id":"thr-123"}\n{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}\n{"type":"turn.completed"}')
+  assert_eq(parsed_x.ok, true, "codex completed ok")
   assert_eq(parsed_x.session_id, "thr-123", "codex thread_id parsed")
   assert_eq(parsed_x.text, "OK", "codex agent_message parsed")
   local parsed_a = agent.parse_output("agy", '{"conversation_id":"conv-99","response":"DONE"}')
+  assert_eq(parsed_a.ok, true, "agy single-object ok")
   assert_eq(parsed_a.session_id, "conv-99", "agy conversation_id parsed")
   assert_eq(parsed_a.text, "DONE", "agy response parsed")
 
@@ -264,7 +263,16 @@ test("verify thrashing breaker and triage decision guard", function()
   assert_eq(t2, true, "second identical sig trips breaker")
   assert_eq(rep, 2, "repeat count")
 
-  local td = verify.parse_triage('{"decision":"pass","summary":"bad summary","items":[{"finding_id":"F1","action":"fix","reason":"real bug"}]}', {})
+  local review_for_triage = {
+    verdict = "changes_requested",
+    summary = "found real bug",
+    test_coverage_ok = true,
+    findings = {
+      { id = "F1", severity = "major", location = "src/a.lua:10", issue = "real bug", suggestion = "fix it" },
+    },
+  }
+  local td, terr = verify.parse_triage('{"decision":"pass","summary":"bad summary","spec_change_reason":null,"items":[{"finding_id":"F1","action":"fix","reason":"real bug"}]}', review_for_triage)
+  assert_true(td ~= nil, "triage valid: " .. tostring(terr))
   assert_eq(td.decision, "rework", "authoritative decision recomputed from items")
 
   -- Plan review guard: deterministically downgrades `approve` -> `revise` if any task has wrong complexity rating!
@@ -623,10 +631,11 @@ test("stream_view formats live actions and agent.parse_output decodes stream-jso
 
   local claude_ndjson = table.concat({
     '{"type":"system","subtype":"init","session_id":"cl-stream-2","cwd":"/repo"}',
-    '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput","input":{"verdict":"pass"}}]}}',
-    '{"duration_api_ms":1200,"session_id":"cl-stream-2"}',
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput","input":{"verdict":"pass","summary":"ok","test_coverage_ok":true,"findings":[]}}]}}',
+    '{"type":"result","subtype":"success","is_error":false,"duration_api_ms":1200,"session_id":"cl-stream-2","result":""}',
   }, "\n")
   local pc = agent.parse_output("claude", claude_ndjson)
+  assert_eq(pc.ok, true, "claude stream-json ok")
   assert_eq(pc.session_id, "cl-stream-2", "claude stream-json session_id")
   assert_true(type(pc.structured) == "table" and pc.structured.verdict == "pass", "claude StructuredOutput extracted")
 
@@ -645,7 +654,14 @@ test("stream_view formats live actions and agent.parse_output decodes stream-jso
   assert_eq(stream_view.latest_action_from_log(log_f, "/repo"), "执行: pytest tests/test_cli.py", "board reads latest live action from stream-json log")
 end)
 
--- 16. Role prompt contracts enforce Deslop iron rules, Red-Then-Green bug reproduction, Prove It Works evidence & Review-to-Lint ratchet
+-- 16. Syntax check across all Lua files in lua/, rex/, and tests/
+test("syntax: all lua/ rex/ tests/ files pass loadfile", function()
+  local ok_syn, count, fails = H.check_syntax()
+  assert_true(count >= 10, "expected >= 10 .lua files checked, got " .. tostring(count))
+  assert_true(ok_syn, "Lua syntax errors:\n- " .. table.concat(fails, "\n- "))
+end)
+
+-- 17. Role prompt contracts enforce Deslop iron rules, Red-Then-Green bug reproduction, Prove It Works evidence & Review-to-Lint ratchet
 test("role prompt contracts enforce Deslop rules, red-then-green reproduction, behavioral evidence, and review-to-lint ratchet", function()
   local p_plan = agent.compose_prompt(cfg, "plan", "decompose spec")
   local p_pr = agent.compose_prompt(cfg, "plan_review", "audit plan")
@@ -676,11 +692,37 @@ test("role prompt contracts enforce Deslop rules, red-then-green reproduction, b
   assert_true(p_sum:find("Review-to-Lint Ratchet", 1, true) ~= nil, "summary includes Review-to-Lint regression ratchet suggestions")
 end)
 
--- Clean up temp dir
-rex.exec({ "rm", "-rf", tmp_root })
+-- Auto-discover and run all unit test modules in tests/unit/*.lua
+H.load_unit_dir(util.join_path(REPO_ROOT, "tests", "unit"))
 
-print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
-if failed > 0 then
-  error("Test failures:\n- " .. table.concat(errors, "\n- "), 0)
+-- Guard against ANY offline unit test leaking live Rex workspaces onto the connected Rex server
+local live_sessions_after = capture_live_session_set()
+if live_sessions_before and live_sessions_after then
+  local leaked = {}
+  for sid, lbl in pairs(live_sessions_after) do
+    if live_sessions_before[sid] == nil then
+      leaked[#leaked + 1] = lbl .. " (" .. sid .. ")"
+    end
+  end
+  if #leaked > 0 then
+    table.sort(leaked)
+    H.record_failure("isolation: zero live Rex sessions leaked", "offline test suite leaked live Rex session(s): " .. table.concat(leaked, ", "))
+  end
 end
-return { passed = passed, failed = failed }
+
+-- Clean up harness-owned temporary directories; cleanup failures fail the suite
+local clean_ok, clean_errs = H.cleanup_all()
+if not clean_ok then
+  H.record_failure("cleanup: tmpdirs", table.concat(clean_errs or {}, "; "))
+end
+
+local summary = H.summary()
+if summary.skipped > 0 then
+  print(string.format("\nSUMMARY: %d passed, %d failed (%d skipped, only=%s)", summary.passed, summary.failed, summary.skipped, tostring(H.get_filter())))
+else
+  print(string.format("\nSUMMARY: %d passed, %d failed", summary.passed, summary.failed))
+end
+if summary.failed > 0 then
+  error("Test failures:\n- " .. table.concat(summary.errors, "\n- "), 0)
+end
+return { passed = summary.passed, failed = summary.failed, skipped = summary.skipped }
