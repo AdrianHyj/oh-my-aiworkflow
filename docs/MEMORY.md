@@ -73,14 +73,14 @@
 
 ### 日常开发与验收
 
-在当前仓库或 worktree 根目录运行 **118 项离线测试**（配合 `rex config check` 静态检查 `bindings: 0, actions: 16, 0 error`）。保持命令使用 `"$PWD"`，确保加载当前 worktree 的代码和测试。在 Rex 的 Lua 环境中使用带归属标记的临时目录、假模型程序和桩函数隔离测试。
+在当前仓库或 worktree 根目录运行 **121 项离线测试**（配合 `rex config check` 静态检查 `bindings: 0, actions: 16, 0 error`，并在结束时强制校验零真实 Rex 会话泄漏）。保持命令使用 `"$PWD"`，确保加载当前 worktree 的代码和测试。在 Rex 的 Lua 环境中使用带归属标记的临时目录、假模型程序和桩函数隔离测试。
 
 ```sh
 rex config check
 rex do "$PWD/tests/run_tests.lua"
 ```
 
-离线入口包含 17 项核心回归（覆盖 TOML、DAG、CR、模型切换/严格不降级/零记忆 CLI 参数、方案难度评审重算、worktree、`wf-wrap`、状态锁合并、看板动态高度比例与 `PR` 评审专行、流式输出、全仓 Lua 语法检查以及角色契约 Deslop/先红后绿/物理实证/防回归棘轮检查），外加自动加载的 `tests/unit/*.lua`（101 项测试，覆盖隔离支架、候选树、审查裁决、失败与预算、交付闸门）。
+离线入口包含 17 项核心回归（覆盖 TOML、DAG、CR、模型切换/严格不降级/零记忆 CLI 参数、方案难度评审重算、worktree、`wf-wrap`、状态锁合并、看板动态高度比例与 `PR` 评审专行、流式输出、全仓 Lua 语法检查以及角色契约 Deslop/先红后绿/物理实证/防回归棘轮检查），外加自动加载的 `tests/unit/*.lua`（104 项测试，覆盖隔离支架与零建窗泄漏、候选树、审查裁决与原地重试、失败识别/0-token 启动网络瞬断阶梯退避与预算、交付闸门）。
 
 ### 专用 Rex 服务上的端到端测试
 

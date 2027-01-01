@@ -46,6 +46,30 @@ local function count_active_runs(st)
   return n
 end
 
+local function parse_backoff_schedule(cfg)
+  local raw = cfg and cfg.settings and cfg.settings.transient_network_backoff_seconds
+  if raw == nil then
+    return { 3, 8, 15 }
+  end
+  local out = {}
+  if type(raw) == "table" then
+    for _, v in ipairs(raw) do
+      local n = tonumber(v)
+      if n and n >= 0 then out[#out + 1] = n end
+    end
+    return out
+  elseif type(raw) == "string" then
+    for tok in raw:gmatch("[^,%s]+") do
+      local n = tonumber(tok)
+      if n and n >= 0 then out[#out + 1] = n end
+    end
+    return out
+  elseif type(raw) == "number" and raw >= 0 then
+    return { raw }
+  end
+  return { 3, 8, 15 }
+end
+
 -- Compute total duration of the union of closed intervals { {s1, e1}, {s2, e2}, ... }.
 local function interval_union_seconds(intervals)
   if type(intervals) ~= "table" or #intervals == 0 then return 0 end
@@ -715,7 +739,11 @@ local function spawn_wrapped_run(ctx, opts)
     access = opts.access,
   })
   if not child_argv then
-    if task then task.status = "waiting" end
+    if task then
+      task.status = "waiting"
+      task.waiting_phase = opts.phase or opts.role
+      task.waiting_role = opts.role
+    end
     state.set_waiting(st, "error", cerr, { "retry", "abort" }, opts.task_id)
     state.save(rdir, st)
     return nil, cerr
@@ -796,7 +824,11 @@ local function spawn_wrapped_run(ctx, opts)
       handoff.append_live_feed(rdir, "summary_failed", smsg)
       state.save(rdir, st)
     else
-      if task then task.status = "waiting" end
+      if task then
+        task.status = "waiting"
+        task.waiting_phase = opts.phase or opts.role
+        task.waiting_role = opts.role
+      end
       state.set_waiting(st, "error", cerr, { "retry", "abort" }, opts.task_id)
       state.save(rdir, st)
     end
@@ -814,7 +846,11 @@ local function spawn_wrapped_run(ctx, opts)
     keep_open = true,
   }
   if not pane then
-    if task then task.status = "waiting" end
+    if task then
+      task.status = "waiting"
+      task.waiting_phase = opts.phase or opts.role
+      task.waiting_role = opts.role
+    end
     state.set_waiting(st, "error", "failed to spawn Rex pane: " .. tostring(serr), { "retry", "abort" }, opts.task_id)
     state.save(rdir, st)
     return nil, serr
@@ -828,6 +864,7 @@ local function spawn_wrapped_run(ctx, opts)
     phase = opts.phase or opts.role,
     round = opts.round or 1,
     attempt = tonumber(opts.attempt) or 1,
+    net_retry = tonumber(opts.net_retry) or 0,
     profile_name = prof.name,
     tool = prof.tool,
     model = prof.model,
@@ -1425,6 +1462,38 @@ handle_code_done = function(ctx, run_rec)
   })
 end
 
+local function build_triage_prompt(rdir, st, task, task_id, round)
+  local tdir = state.task_dir(rdir, task_id)
+  local diff_path = util.join_path(tdir, string.format("diff-%d.patch", round))
+  local test_log = util.join_path(tdir, string.format("test-%d.log", round))
+  local review_path = util.join_path(tdir, string.format("review-%d.json", round))
+  local triage_prompt = string.format(
+    "Triage review findings for task %s round %d.\nSpec: `%s`\nTask brief: `%s`\nDiff patch: `%s`\nTest output: `%s`\nReview JSON: `%s`\nOutput strict JSON matching triage schema.",
+    task_id,
+    round,
+    tostring(st.spec_path or ""),
+    util.join_path(tdir, "task.md"),
+    diff_path,
+    test_log,
+    review_path
+  )
+  local result_path = util.join_path(tdir, string.format("result-%d.md", round))
+  local worker_notice = nil
+  if task and task.worker_spec_change_notice and (task.worker_spec_change_round == nil or task.worker_spec_change_round == round) then
+    worker_notice = task.worker_spec_change_notice
+  else
+    worker_notice = verify.read_spec_change_notice(result_path)
+  end
+  if worker_notice then
+    triage_prompt = triage_prompt .. string.format(
+      "\nWorker NEEDS_SPEC_CHANGE note (from `%s`):\n%s\nConsider this note when triaging findings and deciding whether needs_spec_change is warranted.",
+      result_path,
+      worker_notice
+    )
+  end
+  return triage_prompt, review_path, diff_path, test_log
+end
+
 local function handle_review_done(ctx, run_rec, parsed_out)
   local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
   local task_id = run_rec.task_id
@@ -1463,7 +1532,11 @@ local function handle_review_done(ctx, run_rec, parsed_out)
       })
       return
     end
-    if task then task.status = "waiting" end
+    if task then
+      task.status = "waiting"
+      task.waiting_phase = "review"
+      task.waiting_role = run_rec.role or "review"
+    end
     state.set_waiting(st, "error", task_id .. " review returned invalid JSON: " .. tostring(rerr), { "retry", "skip", "abort" }, task_id)
     state.save(rdir, st)
     return
@@ -1493,30 +1566,7 @@ local function handle_review_done(ctx, run_rec, parsed_out)
     return
   end
 
-  local triage_prompt = string.format(
-    "Triage review findings for task %s round %d.\nSpec: `%s`\nTask brief: `%s`\nDiff patch: `%s`\nTest output: `%s`\nReview JSON: `%s`\nOutput strict JSON matching triage schema.",
-    task_id,
-    round,
-    tostring(st.spec_path or ""),
-    util.join_path(tdir, "task.md"),
-    diff_path,
-    test_log,
-    review_path
-  )
-  local result_path = util.join_path(tdir, string.format("result-%d.md", round))
-  local worker_notice = nil
-  if task and task.worker_spec_change_notice and (task.worker_spec_change_round == nil or task.worker_spec_change_round == round) then
-    worker_notice = task.worker_spec_change_notice
-  else
-    worker_notice = verify.read_spec_change_notice(result_path)
-  end
-  if worker_notice then
-    triage_prompt = triage_prompt .. string.format(
-      "\nWorker NEEDS_SPEC_CHANGE note (from `%s`):\n%s\nConsider this note when triaging findings and deciding whether needs_spec_change is warranted.",
-      result_path,
-      worker_notice
-    )
-  end
+  local triage_prompt = build_triage_prompt(rdir, st, task, task_id, round)
 
   -- If conductor is paused waiting for quota recovery, park cleanly with full report queued!
   if st.conductor_paused then
@@ -1577,7 +1627,11 @@ local function handle_triage_done(ctx, run_rec, parsed_out)
   local review_data, rev_read_err = util.read_json(review_path)
   if type(review_data) ~= "table" then
     local terr = "failed to read review file " .. review_path .. ": " .. tostring(rev_read_err or "invalid JSON")
-    if task then task.status = "waiting" end
+    if task then
+      task.status = "waiting"
+      task.waiting_phase = "review"
+      task.waiting_role = "review"
+    end
     state.set_waiting(st, "error", task_id .. " triage cannot proceed: " .. terr, { "retry", "skip", "abort" }, task_id)
     state.save(rdir, st)
     return
@@ -1605,7 +1659,11 @@ local function handle_triage_done(ctx, run_rec, parsed_out)
       })
       return
     end
-    if task then task.status = "waiting" end
+    if task then
+      task.status = "waiting"
+      task.waiting_phase = "triage"
+      task.waiting_role = run_rec.role or "triage"
+    end
     state.set_waiting(st, "error", task_id .. " triage returned invalid JSON: " .. tostring(terr), { "retry", "skip", "abort" }, task_id)
     state.save(rdir, st)
     return
@@ -2603,6 +2661,67 @@ local function handle_run_finished(ctx, run_key, meta)
       return
     end
 
+    -- Stepped non-blocking backoff self-healing for 0-token startup network/TLS blips
+    -- (e.g. AGY `loadCodeAssist: EOF`, connection reset, TLS handshake timeout).
+    -- Refunds the 0-token failed startup invocation and does NOT burn a coding round or idle busy_seconds!
+    local is_net_blip, net_pat = agent.check_transient_network_error(run_rec.tool, raw_log)
+    local backoff_delays = parse_backoff_schedule(cfg)
+    local cur_net_retry = tonumber(run_rec.net_retry) or 0
+    if not interrupted and not timed_out and is_net_blip and run_rec.prompt and cur_net_retry < #backoff_delays then
+      local next_net = cur_net_retry + 1
+      local delay_sec = math.max(0, tonumber(backoff_delays[next_net]) or 3)
+      local retry_at = now_epoch(ctx) + delay_sec
+      st.total_invocations = math.max(0, (tonumber(st.total_invocations) or 1) - 1)
+      st.pending_retries = type(st.pending_retries) == "table" and st.pending_retries or {}
+      local rkey = tostring(run_rec.task_id or "RUN") .. ":" .. tostring(run_rec.phase or run_rec.role)
+      st.pending_retries[rkey] = {
+        retry_key = rkey,
+        task_id = run_rec.task_id,
+        role = run_rec.role,
+        phase = run_rec.phase,
+        round = run_rec.round,
+        attempt = tonumber(run_rec.attempt) or 1,
+        net_retry = next_net,
+        max_net_retries = #backoff_delays,
+        delay_seconds = delay_sec,
+        retry_at = retry_at,
+        cwd = run_rec.cwd,
+        access = run_rec.access,
+        prompt = run_rec.prompt,
+        extra_add_dirs = run_rec.extra_add_dirs,
+        contract_version = run_rec.contract_version,
+        reason = tostring(net_pat),
+      }
+      if run_rec.task_id and st.tasks[run_rec.task_id] then
+        local pt = st.tasks[run_rec.task_id]
+        if run_rec.phase == "review" then
+          pt.status = "reviewing"
+        elseif run_rec.phase == "triage" then
+          pt.status = "triaging"
+        elseif run_rec.phase == "code" then
+          pt.status = "working"
+        end
+      end
+      local bmsg = string.format(
+        "%s (%s) hit startup network blip (%s); backing off %ds before retry %d/%d",
+        tostring(run_rec.role),
+        tostring(run_rec.task_id or "RUN"),
+        tostring(net_pat),
+        delay_sec,
+        next_net,
+        #backoff_delays
+      )
+      state.record_event(st, "transient_backoff", bmsg, {
+        task_id = run_rec.task_id,
+        phase = run_rec.phase,
+        net_retry = next_net,
+        delay_seconds = delay_sec,
+      })
+      handoff.append_live_feed(rdir, "transient_backoff", bmsg)
+      state.save(rdir, st)
+      return
+    end
+
     local kind = timed_out and "timeout"
       or (interrupted and "interrupted"
       or (exit_code ~= 0 and "crash" or "invalid_terminal"))
@@ -2651,7 +2770,10 @@ local function handle_run_finished(ctx, run_key, meta)
         })
       else
         if run_rec.task_id and st.tasks[run_rec.task_id] then
-          st.tasks[run_rec.task_id].status = "waiting"
+          local et = st.tasks[run_rec.task_id]
+          et.status = "waiting"
+          et.waiting_phase = run_rec.phase
+          et.waiting_role = run_rec.role
         end
         state.set_waiting(st, "error", msg, { "retry", "escalate", "skip", "abort" }, run_rec.task_id)
         state.save(rdir, st)
@@ -2799,6 +2921,87 @@ function M.reconcile_once(ctx)
     end
   end
 
+  -- 1b_net. Drain due stepped-backoff network retries without blocking reconcile_once.
+  local pending_retry_tids = {}
+  local has_pending_backoff = false
+  if type(st.pending_retries) == "table" then
+    local rkeys = {}
+    for k in pairs(st.pending_retries) do rkeys[#rkeys + 1] = k end
+    table.sort(rkeys)
+    local cur_now = now_epoch(ctx)
+    for _, rkey in ipairs(rkeys) do
+      local entry = st.pending_retries[rkey]
+      local tid = type(entry) == "table" and entry.task_id or nil
+      local t = tid and st.tasks and st.tasks[tid] or nil
+      if type(entry) ~= "table"
+        or (tid and (not t or t.status == "done" or t.status == "skipped" or t.waiting_human or (t.escalated_block_id and t.escalated_block_id ~= "") or has_active_run_for_task(st, tid)))
+        or (not tid and (st.waiting_human or has_active_run_for_task(st, nil)))
+      then
+        st.pending_retries[rkey] = nil
+        state.save(rdir, st)
+      elseif t and (entry.phase == "review" or entry.phase == "triage") and is_stale_contract(t, entry.contract_version) then
+        st.pending_retries[rkey] = nil
+        trigger_or_park_reverify(
+          ctx,
+          tid,
+          string.format("re-verifying %s instead of firing stale backoff %s after plan update", tid, tostring(entry.phase))
+        )
+      elseif st.conductor_paused and handoff.is_conductor_subrole(entry.role) then
+        st.pending_retries[rkey] = nil
+        if t then
+          t.status = "awaiting_conductor"
+          t.awaiting_step = entry.phase or entry.role
+          t.awaiting_round = entry.round or 1
+          t.awaiting_prompt = entry.prompt
+          t.awaiting_contract_version = entry.contract_version or (tonumber(t.contract_version) or 1)
+        elseif entry.phase == "summary" then
+          st.stage = "working"
+        end
+        state.save(rdir, st)
+      elseif st.freeze_dispatch then
+        has_pending_backoff = true
+        if tid then pending_retry_tids[tid] = true end
+      elseif cur_now >= (tonumber(entry.retry_at) or 0) then
+        st.pending_retries[rkey] = nil
+        local dispatch_opts = {
+          task_id = tid,
+          role = entry.role,
+          phase = entry.phase,
+          round = entry.round,
+          attempt = entry.attempt or 1,
+          net_retry = entry.net_retry or 1,
+          cwd = entry.cwd,
+          access = entry.access,
+          prompt = entry.prompt,
+          extra_add_dirs = entry.extra_add_dirs,
+          contract_version = entry.contract_version,
+        }
+        if entry.phase == "code" and t then
+          local rv_round = math.max(1, tonumber(entry.round or t.round) or 1)
+          local wt_cwd = (type(t.worktree_dir) == "string" and t.worktree_dir ~= "") and t.worktree_dir or entry.cwd
+          local brief_path, result_path = refresh_task_brief(rdir, st, t, rv_round)
+          local code_role = ((t.complexity == "complex") and "code_complex" or "code_simple")
+          t.code_role = code_role
+          dispatch_opts.role = code_role
+          dispatch_opts.round = rv_round
+          dispatch_opts.cwd = wt_cwd
+          dispatch_opts.contract_version = tonumber(t.contract_version) or 1
+          dispatch_opts.prompt = string.format(
+            "Read task brief `%s` and spec `%s`, implement the task in worktree `%s`, run tests for all test points, and write your summary to `%s`. Do NOT git commit or push.",
+            brief_path, tostring(st.spec_path or ""), tostring(wt_cwd or ""), result_path
+          )
+        elseif entry.phase == "summary" then
+          dispatch_opts.prompt = build_summary_prompt(cfg, rdir, st)
+        end
+        state.save(rdir, st)
+        spawn_wrapped_run(ctx, dispatch_opts)
+      else
+        has_pending_backoff = true
+        if tid then pending_retry_tids[tid] = true end
+      end
+    end
+  end
+
   -- 1c. Crash / orphan intermediate-state self-recovery:
   --     If wf_daemon restarted mid-pytest or mid-step, recover any task stuck in an intermediate
   --     status with NO live entry in st.active_runs so it NEVER hangs silently!
@@ -2808,7 +3011,7 @@ function M.reconcile_once(ctx)
   end
   for _, tid in ipairs(st.task_order or {}) do
     local t = st.tasks and st.tasks[tid]
-    if t and not active_tids[tid] and not (t.escalated_block_id and t.escalated_block_id ~= "") and not t.waiting_human and not t.budget_blocked_run and not t.needs_reverify then
+    if t and not active_tids[tid] and not pending_retry_tids[tid] and not (t.escalated_block_id and t.escalated_block_id ~= "") and not t.waiting_human and not t.budget_blocked_run and not t.needs_reverify then
       if t.status == "verifying" or t.status == "merging" or t.status == "reviewing" or t.status == "triaging" then
         if not can_resume_task_now(st, cfg, t) then
           t.status = "waiting"
@@ -2818,15 +3021,48 @@ function M.reconcile_once(ctx)
           state.record_event(st, "orphan_deferred", string.format("deferred orphaned %s verification until unfrozen/dependencies ready", tid), { task_id = tid })
           state.save(rdir, st)
         else
-          t.status = "verifying"
-          state.record_event(st, "orphan_recovered", string.format("resuming verification for orphaned %s (status=%s)", tid, tostring(t.status)))
-          state.save(rdir, st)
-          handle_code_done(ctx, {
-            task_id = tid,
-            round = math.max(1, tonumber(t.round) or 1),
-            role = t.code_role or "code_complex",
-            _refresh_brief = true,
-          })
+          local rnd = math.max(1, tonumber(t.round) or 1)
+          local rev_path = util.join_path(state.task_dir(rdir, tid), string.format("review-%d.json", rnd))
+          local can_resume_triage_direct = (t.status == "triaging")
+            and (type(util.read_json(rev_path)) == "table")
+            and (not is_stale_contract(t, t.verified_contract_version))
+          if can_resume_triage_direct then
+            local tprompt, rpath = build_triage_prompt(rdir, st, t, tid, rnd)
+            local tcv = tonumber(t.verified_contract_version or t.contract_version) or 1
+            if st.conductor_paused then
+              t.status = "awaiting_conductor"
+              t.awaiting_step = "triage"
+              t.awaiting_round = rnd
+              t.awaiting_review_path = rpath
+              t.awaiting_prompt = tprompt
+              t.awaiting_contract_version = tcv
+              state.save(rdir, st)
+            else
+              t.status = "triaging"
+              state.record_event(st, "triage_resumed", string.format("resuming triage in-place for %s (round %d)", tid, rnd), { task_id = tid })
+              state.save(rdir, st)
+              spawn_wrapped_run(ctx, {
+                task_id = tid,
+                role = "triage",
+                phase = "triage",
+                round = rnd,
+                cwd = t.worktree_dir,
+                access = "read-only",
+                prompt = tprompt,
+                contract_version = tcv,
+              })
+            end
+          else
+            t.status = "verifying"
+            state.record_event(st, "orphan_recovered", string.format("resuming verification for orphaned %s (status=%s)", tid, tostring(t.status)))
+            state.save(rdir, st)
+            handle_code_done(ctx, {
+              task_id = tid,
+              round = rnd,
+              role = t.code_role or "code_complex",
+              _refresh_brief = true,
+            })
+          end
         end
       elseif t.status == "working" or t.status == "dispatched" or t.status == "conflict" then
         t.round = math.max(0, (tonumber(t.round) or 1) - 1)
@@ -2849,7 +3085,7 @@ function M.reconcile_once(ctx)
   -- Recover orphaned `summary` stage if daemon restarted before summary finished,
   -- recover legacy `waiting_kind="acceptance"` runs lacking an acceptance baseline SHA,
   -- OR finalize delivery immediately when summary already succeeded or `summary_failed` was accepted.
-  if st.stage == "summary" and count_active_runs(st) == 0 and not st.conductor_paused and not st.freeze_dispatch and not st.pushed_back and not st.budget_blocked_run then
+  if st.stage == "summary" and count_active_runs(st) == 0 and not has_pending_backoff and not st.conductor_paused and not st.freeze_dispatch and not st.pushed_back and not st.budget_blocked_run then
     local has_acc_baseline = delivery.validate_acceptance_baseline_sha(st)
     if not has_acc_baseline and (not st.waiting_human or st.waiting_kind == "acceptance") then
       -- Legacy summary-stage state (including old waiting_kind="acceptance" parked for manual push-back)
@@ -3051,7 +3287,7 @@ function M.reconcile_once(ctx)
     end
 
     -- 3. Check all tasks complete -> enforce delivery gates -> full acceptance test -> summary
-    if not st.conductor_paused and not st.freeze_dispatch and not st.waiting_human and dag.all_done(st) and count_active_runs(st) == 0 and st.stage ~= "summary" and st.stage ~= "done" then
+    if not st.conductor_paused and not st.freeze_dispatch and not st.waiting_human and not has_pending_backoff and dag.all_done(st) and count_active_runs(st) == 0 and st.stage ~= "summary" and st.stage ~= "done" then
       local stats = dag.completion_stats(st)
       if stats.done == 0 then
         local msg = string.format("没有任何任务完成（已完成 0/%d，跳过 %d），不能生成汇总或推回", stats.total, stats.skipped)
@@ -3276,6 +3512,7 @@ function M.reconcile_once(ctx)
   if count_active_runs(st) == 0
     and not has_active_escalate
     and not has_active_push
+    and not has_pending_backoff
     and not st.waiting_human
     and st.stage ~= "done"
     and st.stage ~= "aborted"

@@ -1,7 +1,7 @@
 # oh-my-aiworkflow v2 — PRD 与架构规范
 
 > **状态（截至 2026-12-31）**：
-> - 已正式归档 v1（`archive/v1-main`、`archive/v1-task-parallel` 与标签 `v1-final`）并部署激活于 `/Users/adrian/Documents/oh-my-aiworkflow` 主分支（16 个 `wf_*` action，0 全局快捷键绑定），通过 **118 项离线回归测试**（全量隔离支架、候选树一致性、审查裁决契约、失败识别与运行预算、交付把关、角色契约护栏及全仓语法校验；专用 Rex 服务另备 1 + 16 项端到端测试，详见第 6 节）；后续演进统一遵循新分支 + GitHub PR 审核合入规范。
+> - 已正式归档 v1（`archive/v1-main`、`archive/v1-task-parallel` 与标签 `v1-final`）并部署激活于 `/Users/adrian/Documents/oh-my-aiworkflow` 主分支（16 个 `wf_*` action，0 全局快捷键绑定），通过 **121 项离线回归测试**（全量隔离支架与零会话泄漏守卫、候选树一致性、审查裁决契约与原地重试、失败识别与 0-token 网络瞬断阶梯退避、运行预算、交付把关、角色契约护栏及全仓语法校验；专用 Rex 服务另备 1 + 16 项端到端测试，详见第 6 节）；后续演进统一遵循新分支 + GitHub PR 审核合入规范。
 > - 已在真实生产项目 `Project_My_Daily_News` 连续跑通 `日报优化`、`早报优化`、`早报容量调优`、`午报问题` 四轮完整需求交付。
 
 ---
@@ -146,7 +146,7 @@
 
 ## 6. 回归测试与批次边界
 
-从待测仓库或 worktree 根目录运行离线入口。全量运行包含 **118 项**，自动加载 `tests/unit/*.lua`，并通过 `loadfile` 检查 `lua/`、`rex/` 和 `tests/` 下的 Lua 文件。测试使用临时目录、假程序和桩函数隔离真实的 Rex 会话、模型与网络。
+从待测仓库或 worktree 根目录运行离线入口。全量运行包含 **121 项**，自动加载 `tests/unit/*.lua`，通过 `loadfile` 检查 `lua/`、`rex/` 和 `tests/` 下的 Lua 文件，并校验全程零真实 Rex 会话泄漏。测试使用临时目录、假程序和桩函数隔离真实的 Rex 会话、模型与网络。
 
 ```sh
 rex do "$PWD/tests/run_tests.lua"

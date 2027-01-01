@@ -132,6 +132,52 @@ function M.check_quota_text(cfg, tool, text)
   return false
 end
 
+-- Detect 0-token pre-execution transport / handshake network blips (e.g. AGY `loadCodeAssist: EOF`,
+-- TLS handshake timeout, connection reset) where the CLI failed to reach the server before executing
+-- any tool or turn. Returns `true, matched_pattern` ONLY when zero tool/step activity occurred.
+function M.check_transient_network_error(_tool, text)
+  if type(text) ~= "string" or text == "" then return false end
+  local low = text:lower()
+  -- Never treat a mid-turn failure (after tool calls / edits / commands already started) as a 0-token startup blip
+  if low:find('"step_update"', 1, true)
+    or low:find('"tool_use"', 1, true)
+    or low:find('"command_execution"', 1, true)
+    or low:find('"file_change"', 1, true)
+    or low:find('"web_search"', 1, true)
+  then
+    return false
+  end
+  local direct_patterns = {
+    "loadcodeassist",
+    "eligibility check failed",
+    "tls handshake timeout",
+    "connection reset by peer",
+    "econnreset",
+    "econnrefused",
+    "connection refused",
+    "network issue connecting to the server",
+    "temporary failure in name resolution",
+    "eai_again",
+    "no such host",
+    "unexpected eof",
+  }
+  for _, pat in ipairs(direct_patterns) do
+    if low:find(pat, 1, true) then
+      return true, pat
+    end
+  end
+  if low:find(": eof", 1, true) and (
+    low:find("https://", 1, true)
+    or low:find("http://", 1, true)
+    or low:find("dial tcp", 1, true)
+    or low:find("post ", 1, true)
+    or low:find("get ", 1, true)
+  ) then
+    return true, "http_eof"
+  end
+  return false
+end
+
 -- Preflight AGY usage check (non-blocking if auth times out in headless env)
 function M.preflight_quota(cfg, profile)
   if profile.tool ~= "agy" then return { ok = true } end

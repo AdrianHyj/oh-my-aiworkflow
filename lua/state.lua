@@ -160,6 +160,7 @@ function M.merge_control_updates(disk_st, mem_st)
   end
   if disk_st.stage == "aborted" or disk_st.stage == "done" then
     mem_st.stage = disk_st.stage
+    mem_st.pending_retries = {}
   elseif (mem_st.stage == "summary" or mem_st.stage == "verify" or (mem_st.stage == "done" and disk_st.pushed_back ~= true)) and disk_st.stage == "working" then
     mem_st.stage = "working"
     mem_st.summary_path = disk_st.summary_path
@@ -322,6 +323,17 @@ function M.merge_control_updates(disk_st, mem_st)
         if dt.escalated_block_id ~= "" and dt.needs_reverify == nil then
           mt.needs_reverify = nil
         end
+        if dt.escalated_block_id ~= "" then
+          mt.waiting_phase = nil
+          mt.waiting_role = nil
+          if type(mem_st.pending_retries) == "table" then
+            for rkey, rec in pairs(mem_st.pending_retries) do
+              if type(rec) == "table" and rec.task_id == tid then
+                mem_st.pending_retries[rkey] = nil
+              end
+            end
+          end
+        end
       end
       if dt.escalated_meta_path ~= nil then mt.escalated_meta_path = dt.escalated_meta_path end
       if dt.status == "skipped" then
@@ -334,6 +346,13 @@ function M.merge_control_updates(disk_st, mem_st)
         mt.budget_blocked_run = nil
         mt.needs_reverify = nil
         mt.pending_rework_context = nil
+        if type(mem_st.pending_retries) == "table" then
+          for rkey, rec in pairs(mem_st.pending_retries) do
+            if type(rec) == "table" and rec.task_id == tid then
+              mem_st.pending_retries[rkey] = nil
+            end
+          end
+        end
       elseif mt.status == "skipped" and dt.status == "pending" then
         mt.status = "pending"
         mt.round = dt.round

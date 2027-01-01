@@ -1603,8 +1603,22 @@ elseif cmd == "resolve" then
   local rdir = resolve_run_dir()
   local st = must(state.load(rdir))
   local action = must(args.action, "missing action")
-  if action ~= "abort" and action ~= "pause_conductor" then
+  local want_workspace = (args.ensure_workspace == true)
+    or (
+      args.ensure_workspace ~= false
+      and (cfg.settings and cfg.settings.auto_prompt_on_complete ~= false)
+      and (cfg.settings.session_mode ~= "current")
+    )
+  if action ~= "abort" and action ~= "pause_conductor" and want_workspace then
     ensure_run_workspace_alive(rdir, st, { ensure_discuss = (action == "escalate") })
+  end
+  local function clear_task_pending_retries(tid)
+    if type(st.pending_retries) ~= "table" then return end
+    for rkey, rec in pairs(st.pending_retries) do
+      if type(rec) == "table" and ((tid and rec.task_id == tid) or (not tid and rec.task_id == nil)) then
+        st.pending_retries[rkey] = nil
+      end
+    end
   end
   local task_id = args.task_id
   if not task_id then
@@ -1623,6 +1637,7 @@ elseif cmd == "resolve" then
     local prof = must(args.profile, "missing replacement profile")
     if not cfg.profiles[prof] then error("unknown profile: " .. prof, 0) end
     st.exhausted_profiles[prof] = nil
+    clear_task_pending_retries(task_id)
     if task_id and st.tasks[task_id] then
       local t = st.tasks[task_id]
       if t.waiting_phase == "review" or t.waiting_role == "review" then
@@ -1634,6 +1649,22 @@ elseif cmd == "resolve" then
         t.status = "verifying"
         state.clear_waiting(st, task_id)
         state.record_event(st, "fallback", task_id .. " review switched to " .. prof)
+      elseif t.waiting_phase == "triage" or t.waiting_role == "triage" then
+        st.overrides.triage = prof
+        t.waiting_phase = nil
+        t.waiting_role = nil
+        t.budget_blocked_run = nil
+        local rnd = math.max(1, tonumber(t.round) or 1)
+        local rev_path = util.join_path(state.task_dir(rdir, task_id), string.format("review-%d.json", rnd))
+        if t.needs_reverify == true then
+          t.status = "waiting"
+        elseif type(util.read_json(rev_path)) == "table" then
+          t.status = "triaging"
+        else
+          t.status = "verifying"
+        end
+        state.clear_waiting(st, task_id)
+        state.record_event(st, "fallback", task_id .. " triage switched to " .. prof)
       else
         t.override = prof
         t.waiting_phase = nil
@@ -1832,6 +1863,7 @@ elseif cmd == "resolve" then
       must(save_control(rdir, st))
       return { ok = true, action = action, gate = wk, retried_tasks = retry_list }
     elseif task_id and st.tasks[task_id] then
+      clear_task_pending_retries(task_id)
       local t = st.tasks[task_id]
       if t.budget_blocked_run ~= nil or t.needs_reverify == true then
         -- Preserve budget_blocked_run / needs_reverify, round, and blocked phase so daemon 1d retries
@@ -1852,6 +1884,18 @@ elseif cmd == "resolve" then
         t.status = "verifying"
         state.clear_waiting(st, task_id)
         state.record_event(st, "retry", "retrying review for " .. task_id)
+      elseif t.waiting_phase == "triage" or t.waiting_role == "triage" then
+        t.waiting_phase = nil
+        t.waiting_role = nil
+        local rnd = math.max(1, tonumber(t.round) or 1)
+        local rev_path = util.join_path(state.task_dir(rdir, task_id), string.format("review-%d.json", rnd))
+        if type(util.read_json(rev_path)) == "table" then
+          t.status = "triaging"
+        else
+          t.status = "verifying"
+        end
+        state.clear_waiting(st, task_id)
+        state.record_event(st, "retry", "retrying triage for " .. task_id)
       else
         t.waiting_phase = nil
         t.waiting_role = nil
@@ -2043,10 +2087,13 @@ elseif cmd == "resolve" then
     })
     t.escalated_block_id = pane.block_id
     t.escalated_meta_path = esc_meta
-    -- Interactive takeover invalidates any stale budget-blocked review/triage step;
+    -- Interactive takeover invalidates any stale budget-blocked or error-blocked review/triage step;
     -- exiting escalation will re-verify and start fresh review from the edited worktree.
     t.budget_blocked_run = nil
     t.needs_reverify = nil
+    t.waiting_phase = nil
+    t.waiting_role = nil
+    clear_task_pending_retries(task_id)
     state.record_event(st, "escalate", "opened interactive escalation pane for " .. task_id, { block_id = pane.block_id })
     must(save_control(rdir, st))
     return { ok = true, block_id = pane.block_id, task_id = task_id }

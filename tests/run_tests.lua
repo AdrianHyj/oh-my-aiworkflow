@@ -18,6 +18,23 @@ local agent = require("agent")
 local verify = require("verify")
 local board = require("board")
 local stream_view = require("stream_view")
+local rexc = require("rex_compat")
+
+local function capture_live_session_set()
+  local ok, res = pcall(rexc.list_sessions)
+  if not ok or type(res) ~= "table" or type(res.sessions) ~= "table" then
+    return nil
+  end
+  local map = {}
+  for _, s in ipairs(res.sessions) do
+    if type(s) == "table" and type(s.session_id) == "string" and s.session_id ~= "" then
+      map[s.session_id] = tostring(s.label or "")
+    end
+  end
+  return map
+end
+
+local live_sessions_before = capture_live_session_set()
 
 if rex.args and rex.args.only then
   H.set_filter(rex.args.only)
@@ -677,6 +694,21 @@ end)
 
 -- Auto-discover and run all unit test modules in tests/unit/*.lua
 H.load_unit_dir(util.join_path(REPO_ROOT, "tests", "unit"))
+
+-- Guard against ANY offline unit test leaking live Rex workspaces onto the connected Rex server
+local live_sessions_after = capture_live_session_set()
+if live_sessions_before and live_sessions_after then
+  local leaked = {}
+  for sid, lbl in pairs(live_sessions_after) do
+    if live_sessions_before[sid] == nil then
+      leaked[#leaked + 1] = lbl .. " (" .. sid .. ")"
+    end
+  end
+  if #leaked > 0 then
+    table.sort(leaked)
+    H.record_failure("isolation: zero live Rex sessions leaked", "offline test suite leaked live Rex session(s): " .. table.concat(leaked, ", "))
+  end
+end
 
 -- Clean up harness-owned temporary directories; cleanup failures fail the suite
 local clean_ok, clean_errs = H.cleanup_all()
