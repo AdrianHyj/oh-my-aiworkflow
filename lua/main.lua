@@ -23,6 +23,7 @@ local daemon = require("daemon")
 local handoff = require("handoff")
 local board = require("board")
 local stream_view = require("stream_view")
+local delivery = require("delivery")
 
 local args = rex.args or {}
 local repo_root = args.repo_root or default_repo_root
@@ -45,6 +46,42 @@ local function resolve_run_dir()
   error("missing run_dir (or project + work)", 0)
 end
 
+local function string_list_equal(a, b)
+  a = type(a) == "table" and a or {}
+  b = type(b) == "table" and b or {}
+  if #a ~= #b then return false end
+  for i = 1, #a do
+    if tostring(a[i]) ~= tostring(b[i]) then return false end
+  end
+  return true
+end
+
+local function string_set_equal(a, b)
+  a = type(a) == "table" and a or {}
+  b = type(b) == "table" and b or {}
+  if #a ~= #b then return false end
+  local sa, sb = {}, {}
+  for i = 1, #a do sa[i] = tostring(a[i]) end
+  for i = 1, #b do sb[i] = tostring(b[i]) end
+  table.sort(sa)
+  table.sort(sb)
+  for i = 1, #sa do
+    if sa[i] ~= sb[i] then return false end
+  end
+  return true
+end
+
+local function task_contract_changed(old, new_t)
+  if type(old) ~= "table" or type(new_t) ~= "table" then return false end
+  if tostring(old.title or "") ~= tostring(new_t.title or "") then return true end
+  if tostring(old.accept_cmd or "") ~= tostring(new_t.accept_cmd or "") then return true end
+  if tostring(old.description or "") ~= tostring(new_t.description or "") then return true end
+  if not string_list_equal(old.test_points, new_t.test_points) then return true end
+  if not string_list_equal(old.owns, new_t.owns) then return true end
+  if not string_set_equal(old.depends_on, new_t.depends_on) then return true end
+  return false
+end
+
 local function sync_plan_into_state(rdir, st, plan_path)
   local plan = must(util.read_json(plan_path))
   local valid, errs = dag.validate_plan(plan)
@@ -53,7 +90,9 @@ local function sync_plan_into_state(rdir, st, plan_path)
   end
 
   local prev_tasks = st.tasks or {}
-  local is_midflight = st.cloned == true and (st.stage == "dispatch" or st.stage == "working" or st.stage == "verify")
+  local is_midflight = st.cloned == true and (
+    st.stage == "dispatch" or st.stage == "working" or st.stage == "verify" or st.stage == "summary"
+  )
   st.tasks = {}
   st.task_order = {}
   local lock_pats = (cfg.settings and cfg.settings.lockfile_patterns) or {}
@@ -76,20 +115,112 @@ local function sync_plan_into_state(rdir, st, plan_path)
       entry.last_tool = old.last_tool
       entry.last_model = old.last_model
       entry.last_session_id = old.last_session_id
+      entry.code_role = old.code_role
       entry.override = old.override
+      entry.error_signatures = old.error_signatures
+      entry.run_history = old.run_history
+      entry.reviewed_tree = old.reviewed_tree
+      entry.contract_version = tonumber(old.contract_version) or 1
+      entry.verified_contract_version = old.verified_contract_version
+      entry.brief_contract_version = old.brief_contract_version
+      entry.brief_spec_path = old.brief_spec_path
+      entry.current_brief_context = old.current_brief_context
+      entry.current_brief_round = old.current_brief_round
+      entry.tree_mismatch_count = old.tree_mismatch_count
+      entry.tree_mismatch_round = old.tree_mismatch_round
+      entry.needs_merge_test = old.needs_merge_test
       entry.rejected_findings = old.rejected_findings
       entry.waiting_human = old.waiting_human
       entry.waiting_kind = old.waiting_kind
       entry.waiting_reason = old.waiting_reason
       entry.waiting_options = old.waiting_options
+      entry.awaiting_step = old.awaiting_step
+      entry.awaiting_round = old.awaiting_round
+      entry.awaiting_prompt = old.awaiting_prompt
+      entry.awaiting_review_path = old.awaiting_review_path
+      entry.awaiting_contract_version = old.awaiting_contract_version
+      entry.escalated_block_id = old.escalated_block_id
+      entry.escalated_meta_path = old.escalated_meta_path
+      entry.spec_change_notice = old.spec_change_notice
+      entry.spec_change_round = old.spec_change_round
+      entry.spec_change_result_path = old.spec_change_result_path
+      entry.spec_change_test_log = old.spec_change_test_log
+      entry.worker_spec_change_notice = old.worker_spec_change_notice
+      entry.worker_spec_change_round = old.worker_spec_change_round
+      entry.pending_rework_context = old.pending_rework_context
+      entry.budget_blocked_run = old.budget_blocked_run
+      entry.needs_reverify = old.needs_reverify
       entry.scope_drift = nil
+      if old.status ~= "done" and old.status ~= "skipped" and task_contract_changed(old, entry) then
+        -- Verification/review contract changed via mid-run plan update:
+        -- bump contract_version, invalidate stale reviewed_tree, and require re-verification
+        -- for any task that already entered verification/review/triage/merge/awaiting_conductor
+        -- or has a pending review/triage budget resume.
+        entry.contract_version = (tonumber(old.contract_version) or 1) + 1
+        entry.reviewed_tree = nil
+        entry.verified_contract_version = nil
+        entry.tree_mismatch_count = 0
+        local bphase = old.budget_blocked_run and (old.budget_blocked_run.phase or old.budget_blocked_run.role)
+        local post_code = (
+          old.status == "verifying"
+          or old.status == "reviewing"
+          or old.status == "triaging"
+          or old.status == "merging"
+          or old.status == "awaiting_conductor"
+          or bphase == "review"
+          or bphase == "triage"
+          or (type(old.reviewed_tree) == "string" and old.reviewed_tree ~= "")
+          or old.needs_reverify == true
+        )
+        if post_code then
+          entry.needs_reverify = true
+          if bphase == "review" or bphase == "triage" then
+            entry.budget_blocked_run = nil
+          end
+          if old.status == "awaiting_conductor" then
+            entry.awaiting_step = nil
+            entry.awaiting_prompt = nil
+            entry.awaiting_review_path = nil
+            entry.awaiting_contract_version = nil
+          end
+        end
+      end
     else
       entry.status = "pending"
       entry.round = 0
+      entry.contract_version = 1
     end
     entry.touches_lockfile = dag.task_touches_lockfile(entry, lock_pats)
     st.tasks[t.id] = entry
     st.task_order[#st.task_order + 1] = t.id
+  end
+
+  if is_midflight and not dag.all_done(st) then
+    st.acceptance = nil
+    st.delivery_acceptances = {}
+    if type(st.pending_push_sha) == "string" and st.pending_push_sha ~= "" then
+      if st.is_git ~= false and st.origin_repo and st.branch then
+        local orig_sha = git.ref_sha(st.origin_repo, "refs/heads/" .. st.branch)
+        if orig_sha and orig_sha == st.pending_push_sha then
+          st.landed_push_sha = st.pending_push_sha
+        end
+      end
+      st.pending_push_sha = nil
+      st.pending_push_token = nil
+      st.pending_push_owner = nil
+    end
+    if st.stage == "summary" then
+      -- New or unfinished tasks added while paused at summary: clear stale summary resume
+      -- and return to working so unfinished tasks execute before any summary/push-back.
+      st.stage = "working"
+      st.summary_path = nil
+      if st.budget_blocked_run then
+        local rphase = st.budget_blocked_run.phase or st.budget_blocked_run.role
+        if rphase == "summary" then
+          st.budget_blocked_run = nil
+        end
+      end
+    end
   end
 
   if st.cloned and st.clone_dir and util.file_exists(util.join_path(st.clone_dir, ".git")) then
@@ -112,6 +243,21 @@ local function sync_plan_into_state(rdir, st, plan_path)
     st.stage = "plan"
   end
   return #st.task_order
+end
+
+local function clear_pending_push_on_control_change(st)
+  if type(st) ~= "table" then return end
+  if type(st.pending_push_sha) == "string" and st.pending_push_sha ~= "" then
+    if st.is_git ~= false and st.origin_repo and st.branch then
+      local orig_sha = git.ref_sha(st.origin_repo, "refs/heads/" .. st.branch)
+      if orig_sha and orig_sha == st.pending_push_sha then
+        st.landed_push_sha = st.pending_push_sha
+      end
+    end
+  end
+  st.pending_push_sha = nil
+  st.pending_push_token = nil
+  st.pending_push_owner = nil
 end
 
 local function save_control(rdir, st)
@@ -270,6 +416,9 @@ local function generate_plan_headless(rdir, st, out_plan_path)
   end
 
   local parsed = agent.parse_output(prof.tool, (r.stdout or "") .. "\n" .. (r.stderr or ""), tmp_out, nil)
+  if parsed.ok == false then
+    error("headless plan generation did not reach a valid terminal result: " .. tostring(parsed.error), 0)
+  end
   local plan_obj = parsed.structured or util.extract_json(parsed.text or "")
   if type(plan_obj) ~= "table" or type(plan_obj.tasks) ~= "table" then
     error("headless plan did not return valid plan JSON", 0)
@@ -279,7 +428,18 @@ local function generate_plan_headless(rdir, st, out_plan_path)
     error("generated plan failed validation:\n- " .. table.concat(verrs, "\n- "), 0)
   end
   local target_path = out_plan_path or util.join_path(rdir, "02-plan.json")
-  must(util.write_json(target_path, plan_obj, true))
+  must(util.write_json(target_path, plan_obj, true, {
+    arrays = {
+      "tasks",
+      "tasks.*.depends_on",
+      "tasks.*.owns",
+      "tasks.*.test_points",
+    },
+    nullable = {
+      "tasks.*.complexity_reason",
+      "tasks.*.profile",
+    },
+  }))
   return target_path, plan_obj
 end
 
@@ -618,14 +778,15 @@ local function approve_and_materialize_clone(rdir, st, opts)
     error("discussion-only run (non-git directory): initialize git first before dispatching tasks", 0)
   end
   if #(st.task_order or {}) == 0 then error("no tasks loaded", 0) end
-  if type(opts.approved_tasks) == "table" then
-    local approved = {}
-    for _, tid in ipairs(opts.approved_tasks) do approved[tid] = true end
-    for _, tid in ipairs(st.task_order) do
-      if not approved[tid] and st.tasks[tid].status == "pending" then
-        st.tasks[tid].status = "skipped"
-      end
+
+  -- Validate approved_tasks (comma-separated string or array) STRICTLY BEFORE cloning or mutating state!
+  local approved_set = nil
+  if opts.approved_tasks ~= nil then
+    local aset, aerr = dag.validate_approved_tasks(st, opts.approved_tasks)
+    if not aset then
+      error(aerr, 0)
     end
+    approved_set = aset
   end
 
   if not st.cloned or not st.clone_dir or not util.file_exists(util.join_path(st.clone_dir, ".git")) then
@@ -648,6 +809,14 @@ local function approve_and_materialize_clone(rdir, st, opts)
     st.clone_dir = clone_dir
     st.cloned = true
     state.record_event(st, "cloned", "cloned origin into " .. clone_dir .. " on branch " .. st.branch)
+  end
+
+  if approved_set then
+    for _, tid in ipairs(st.task_order) do
+      if not approved_set[tid] and st.tasks[tid].status == "pending" then
+        st.tasks[tid].status = "skipped"
+      end
+    end
   end
 
   local to_commit = {}
@@ -729,7 +898,7 @@ if cmd == "help" then
       "ready        (run_dir)",
       "override     (run_dir, role, profile, reopen_discuss?)",
       "cr           (run_dir, reason, impacted?)",
-      "resolve      (run_dir, action=retry|escalate|fallback|skip|unfreeze|pause_conductor|resume_conductor|abort, profile?, task_id?)",
+      "resolve      (run_dir, action=retry|accept|escalate|fallback|skip|unfreeze|extend_budget|pause_conductor|resume_conductor|abort, profile?, task_id?)",
       "push-back    (run_dir, skip_prompt?)",
       "cleanup      (run_dir, mode=all|clone, force?)",
       "discard      (run_dir, close_session?)",
@@ -1386,7 +1555,11 @@ elseif cmd == "wait-handover" then
 elseif cmd == "cr" then
   local rdir = resolve_run_dir()
   local st = must(state.load(rdir))
-  local reason = must(args.reason, "missing reason")
+  local raw_reason = must(args.reason, "missing reason")
+  local reason = util.trim(tostring(raw_reason):gsub("[\r\n]+", " "):gsub("[ \t]+", " "))
+  if reason == "" then
+    error("missing reason", 0)
+  end
   local impacted = {}
   if type(args.impacted) == "string" and args.impacted ~= "" then
     for id in args.impacted:gmatch("[^,%s]+") do impacted[#impacted + 1] = id end
@@ -1398,18 +1571,23 @@ elseif cmd == "cr" then
   local cr_id = string.format("CR-%03d", cr_num)
   local cr_rel = util.join_path(st.docs_dir or ("docs/" .. st.work), "changes", cr_id .. ".md")
   local cr_abs = (st.cloned and st.clone_dir) and util.join_path(st.clone_dir, cr_rel) or util.join_path(rdir, "changes", cr_id .. ".md")
-  local md = string.format(
+  local function fmt_cr_list(list)
+    if type(list) ~= "table" or #list == 0 then return "无" end
+    return table.concat(list, ", ")
+  end
+  local md = util.strip_trailing_whitespace(string.format(
     "# %s\n\n- Date: %s\n- Previous spec version: v%d\n- Reason: %s\n- Completed affected (create follow-up task): %s\n- Active affected (choose wait vs abort): %s\n- Pending affected (update brief before dispatch): %s\n- Transitive downstream: %s\n",
     cr_id, util.now_iso(), st.spec_version or 1, reason,
-    table.concat(impact.completed_affected, ", "),
-    table.concat(impact.active_affected, ", "),
-    table.concat(impact.pending_affected, ", "),
-    table.concat(impact.downstream, ", ")
-  )
+    fmt_cr_list(impact.completed_affected),
+    fmt_cr_list(impact.active_affected),
+    fmt_cr_list(impact.pending_affected),
+    fmt_cr_list(impact.downstream)
+  ))
   must(util.atomic_write(cr_abs, md))
   st.spec_version = (st.spec_version or 1) + 1
   st.freeze_dispatch = true
   st.freeze_reason = cr_id .. ": " .. reason
+  clear_pending_push_on_control_change(st)
   st.changes[#st.changes + 1] = {
     id = cr_id,
     path = cr_abs,
@@ -1451,6 +1629,8 @@ elseif cmd == "resolve" then
         st.overrides.review = prof
         t.waiting_phase = nil
         t.waiting_role = nil
+        t.budget_blocked_run = nil
+        t.needs_reverify = nil
         t.status = "verifying"
         state.clear_waiting(st, task_id)
         state.record_event(st, "fallback", task_id .. " review switched to " .. prof)
@@ -1459,6 +1639,8 @@ elseif cmd == "resolve" then
         t.waiting_phase = nil
         t.waiting_role = nil
         t.status = "pending"
+        t.budget_blocked_run = nil
+        t.needs_reverify = nil
         state.clear_waiting(st, task_id)
         state.record_event(st, "fallback", task_id .. " switched to " .. prof)
       end
@@ -1478,9 +1660,193 @@ elseif cmd == "resolve" then
 
   elseif action == "retry" then
     st.exhausted_profiles = {}
-    if task_id and st.tasks[task_id] then
+    local wk = st.waiting_kind
+    if wk == "partial_delivery" or wk == "nothing_delivered" then
+      -- Restore specified skipped tasks (validating dependency closure) or default to all skipped tasks
+      local req_raw = args.tasks
+      if req_raw == nil and args.task_id ~= nil and util.trim(tostring(args.task_id)) ~= "" then
+        req_raw = tostring(args.task_id)
+      end
+      local retry_list = {}
+      local retry_set = {}
+      if req_raw ~= nil then
+        local parsed = {}
+        if type(req_raw) == "string" then
+          for tok in req_raw:gmatch("[^,]+") do
+            local trimmed = util.trim(tok)
+            if trimmed ~= "" then parsed[#parsed + 1] = trimmed end
+          end
+        elseif type(req_raw) == "table" then
+          for i = 1, #req_raw do
+            local v = req_raw[i]
+            if type(v) ~= "string" or util.trim(v) == "" then
+              error("tasks must contain non-empty task ID strings", 0)
+            end
+            parsed[#parsed + 1] = util.trim(v)
+          end
+        else
+          error("tasks must be a comma-separated string or array of task IDs", 0)
+        end
+        if #parsed == 0 then
+          error("retry tasks must not be empty", 0)
+        end
+        local unknown = {}
+        local not_skipped = {}
+        for _, tid in ipairs(parsed) do
+          local t = st.tasks and st.tasks[tid]
+          if not t then
+            unknown[#unknown + 1] = tid
+          elseif t.status ~= "skipped" then
+            not_skipped[#not_skipped + 1] = string.format("%s(status=%s)", tid, tostring(t.status))
+          elseif not retry_set[tid] then
+            retry_set[tid] = true
+            retry_list[#retry_list + 1] = tid
+          end
+        end
+        if #unknown > 0 then
+          error("retry tasks contains unknown task ID(s): " .. table.concat(unknown, ", "), 0)
+        end
+        if #not_skipped > 0 then
+          error("retry tasks contains non-skipped task(s): " .. table.concat(not_skipped, ", "), 0)
+        end
+        local missing_deps = {}
+        for _, tid in ipairs(retry_list) do
+          local t = st.tasks[tid]
+          for _, dep in ipairs((t and t.depends_on) or {}) do
+            local dt = st.tasks[dep]
+            if not retry_set[dep] and not (dt and dt.status == "done") then
+              missing_deps[#missing_deps + 1] = string.format("%s depends on %s(%s)", tid, tostring(dep), tostring(dt and dt.status or "missing"))
+            end
+          end
+        end
+        if #missing_deps > 0 then
+          error("retry tasks dependency closure violated: " .. table.concat(missing_deps, "; "), 0)
+        end
+      else
+        for _, tid in ipairs(st.task_order or {}) do
+          local t = st.tasks and st.tasks[tid]
+          if t and t.status == "skipped" then
+            retry_set[tid] = true
+            retry_list[#retry_list + 1] = tid
+          end
+        end
+        if #retry_list == 0 then
+          error("no skipped tasks available to retry for " .. tostring(wk), 0)
+        end
+      end
+
+      local max_rounds = (cfg.settings and tonumber(cfg.settings.max_rounds)) or 3
+      local claimed_slots = {}
+      local claimed_dirs = {}
+      for _, otid in ipairs(st.task_order or {}) do
+        if not retry_set[otid] then
+          local ot = st.tasks and st.tasks[otid]
+          if ot then
+            local holds_pending_wt = (ot.status == "pending")
+              and type(ot.worktree_dir) == "string"
+              and ot.worktree_dir ~= ""
+            if dag.is_active_status(ot.status) or holds_pending_wt then
+              if ot.worktree_slot ~= nil then
+                claimed_slots[ot.worktree_slot] = true
+              end
+              if type(ot.worktree_dir) == "string" and ot.worktree_dir ~= "" then
+                claimed_dirs[util.normalize_path(ot.worktree_dir)] = true
+              end
+            end
+          end
+        end
+      end
+
+      for _, tid in ipairs(retry_list) do
+        local t = st.tasks[tid]
+        local cur_round = tonumber(t.round) or 0
+        local expected_branch = (type(t.task_branch) == "string" and t.task_branch ~= "")
+          and t.task_branch
+          or (tostring(st.branch or "") .. "-" .. tostring(tid))
+        local wt_norm = (type(t.worktree_dir) == "string" and t.worktree_dir ~= "")
+          and util.normalize_path(t.worktree_dir)
+          or nil
+        local slot_taken = (t.worktree_slot ~= nil and claimed_slots[t.worktree_slot])
+          or (wt_norm ~= nil and claimed_dirs[wt_norm])
+        local can_reuse_wt = (not slot_taken)
+          and (wt_norm ~= nil)
+          and git.worktree_branch_matches(t.worktree_dir, expected_branch)
+
+        if can_reuse_wt and cur_round >= 1 then
+          -- Verified exclusive worktree still checked out on this task's branch:
+          -- preserve dirty WIP and keep round in [1, max_rounds-1].
+          if t.worktree_slot ~= nil then claimed_slots[t.worktree_slot] = true end
+          claimed_dirs[wt_norm] = true
+          if type(t.base_sha) ~= "string" or t.base_sha == "" then
+            t.base_sha = git.ref_sha(st.clone_dir, "refs/heads/" .. st.branch) or git.head_sha(t.worktree_dir)
+          end
+          t.round = math.max(1, math.min(cur_round, math.max(1, max_rounds - 1)))
+        else
+          -- Worktree slot was reused by another task, branch mismatched, missing, or never ran:
+          -- clear stale worktree binding so dispatch_code allocates a safe worktree & fresh base_sha.
+          t.worktree_slot = nil
+          t.worktree_dir = nil
+          t.task_branch = nil
+          t.base_sha = nil
+          if cur_round == 0 then
+            t.round = 0
+          else
+            t.round = math.max(0, math.min(cur_round - 1, math.max(0, max_rounds - 1)))
+          end
+        end
+        t.status = "pending"
+        t.error_signatures = {}
+        t.worker_spec_change_notice = nil
+        t.worker_spec_change_round = nil
+        t.spec_change_notice = nil
+        t.spec_change_round = nil
+        t.spec_change_result_path = nil
+        t.spec_change_test_log = nil
+        t.budget_blocked_run = nil
+        t.needs_reverify = nil
+        t.waiting_human = false
+        t.waiting_kind = nil
+        t.waiting_reason = nil
+        t.waiting_options = {}
+      end
+
+      -- Clear stale acceptance/summary/partial-delivery state and resume working stage
+      st.acceptance = nil
+      st.summary_path = nil
+      st.pending_push_sha = nil
+      st.pending_push_token = nil
+      st.pending_push_owner = nil
+      if type(st.delivery_acceptances) == "table" then
+        st.delivery_acceptances.partial_delivery = nil
+        st.delivery_acceptances.acceptance_failed = nil
+        st.delivery_acceptances.summary_failed = nil
+      end
+      st.stage = "working"
+      state.clear_waiting(st)
+      state.record_event(
+        st,
+        "retry",
+        string.format("retrying %s gate: restored skipped task(s) %s to pending", tostring(wk), table.concat(retry_list, ", ")),
+        { gate = wk, tasks = retry_list }
+      )
+      must(save_control(rdir, st))
+      return { ok = true, action = action, gate = wk, retried_tasks = retry_list }
+    elseif task_id and st.tasks[task_id] then
       local t = st.tasks[task_id]
-      if t.waiting_phase == "review" or t.waiting_role == "review" then
+      if t.budget_blocked_run ~= nil or t.needs_reverify == true then
+        -- Preserve budget_blocked_run / needs_reverify, round, and blocked phase so daemon 1d retries
+        -- the exact blocked step (or re-verifies after a plan change) without rolling back to re-coding.
+        t.waiting_phase = nil
+        t.waiting_role = nil
+        t.status = "waiting"
+        state.clear_waiting(st, task_id)
+        local step_desc = (t.budget_blocked_run and (t.budget_blocked_run.phase or t.budget_blocked_run.role)) or "reverify"
+        state.record_event(
+          st,
+          "retry",
+          string.format("retrying blocked %s step for %s", tostring(step_desc), task_id)
+        )
+      elseif t.waiting_phase == "review" or t.waiting_role == "review" then
         t.waiting_phase = nil
         t.waiting_role = nil
         t.status = "verifying"
@@ -1491,23 +1857,158 @@ elseif cmd == "resolve" then
         t.waiting_role = nil
         t.status = "pending"
         t.error_signatures = {}
+        t.worker_spec_change_notice = nil
+        t.worker_spec_change_round = nil
+        t.spec_change_notice = nil
+        t.spec_change_round = nil
+        t.spec_change_result_path = nil
+        t.spec_change_test_log = nil
         t.round = math.max(0, (t.round or 1) - 1)
         state.clear_waiting(st, task_id)
         state.record_event(st, "retry", "requeued " .. task_id)
       end
     else
       st.waiting_role = nil
-      if st.stage == "summary" and not st.summary_path then
-        st.stage = "working"
+      if st.budget_blocked_run ~= nil then
+        -- Preserve run-level budget_blocked_run (e.g. summary) & stage so daemon 1d retries it directly.
+        state.clear_waiting(st)
+        state.record_event(
+          st,
+          "retry",
+          string.format("retrying blocked run-level step (%s)", tostring(st.budget_blocked_run.phase or st.budget_blocked_run.role or "run"))
+        )
+      else
+        if wk == "acceptance_failed" then
+          st.acceptance = nil
+          if type(st.delivery_acceptances) == "table" then
+            st.delivery_acceptances.acceptance_failed = nil
+          end
+          if st.stage == "summary" or st.stage == "verify" then
+            st.stage = "working"
+          end
+          state.clear_waiting(st)
+          state.record_event(st, "retry", "retrying full acceptance test")
+        elseif wk == "summary_failed" then
+          st.summary_path = nil
+          if type(st.delivery_acceptances) == "table" then
+            st.delivery_acceptances.summary_failed = nil
+          end
+          st.stage = "working"
+          state.clear_waiting(st)
+          state.record_event(st, "retry", "retrying summary generation & archive")
+        elseif wk == "delivery_blocked" then
+          st.acceptance = nil
+          st.summary_path = nil
+          clear_pending_push_on_control_change(st)
+          if type(st.delivery_acceptances) == "table" then
+            st.delivery_acceptances.acceptance_failed = nil
+            st.delivery_acceptances.summary_failed = nil
+          end
+          st.stage = "working"
+          state.clear_waiting(st)
+          state.record_event(st, "retry", "retrying acceptance & summary after delivery block")
+        else
+          if type(st.pending_push_sha) == "string" and st.pending_push_sha ~= "" then
+            local pinfo = delivery.inspect_pending_push(cfg, st)
+            if pinfo.stale then
+              clear_pending_push_on_control_change(st)
+            end
+          end
+          if st.stage == "summary" and not st.summary_path then
+            st.stage = "working"
+          end
+          state.clear_waiting(st)
+          state.record_event(st, "retry", "retrying run-level step")
+        end
       end
-      state.clear_waiting(st)
-      state.record_event(st, "retry", "retrying run-level step")
     end
     must(save_control(rdir, st))
     if st.cloned and (args.ensure_daemon == true or (args.ensure_daemon ~= false and cfg.settings and cfg.settings.auto_prompt_on_complete ~= false and not st.freeze_dispatch and not st.conductor_paused)) then
       pcall(handoff.ensure_daemon_alive, repo_root, rdir, st)
     end
     return { ok = true, action = action, task_id = task_id }
+
+  elseif action == "accept" then
+    local wk = st.waiting_kind
+    if not st.waiting_human then
+      error("no waiting delivery gate to accept", 0)
+    end
+    if wk == "nothing_delivered" then
+      error("cannot accept nothing_delivered gate: 0 tasks completed; retry skipped tasks or abort instead", 0)
+    end
+    st.delivery_acceptances = type(st.delivery_acceptances) == "table" and st.delivery_acceptances or {}
+    local cur_sha = (st.cloned and st.clone_dir and st.branch and util.file_exists(util.join_path(st.clone_dir, ".git")))
+      and git.ref_sha(st.clone_dir, "refs/heads/" .. st.branch)
+      or nil
+    local accept_note = args.reason and util.trim(tostring(args.reason)) or nil
+
+    if wk == "partial_delivery" then
+      local stats = dag.completion_stats(st)
+      if stats.done == 0 then
+        error("cannot accept partial_delivery: 0 tasks completed", 0)
+      end
+      st.delivery_acceptances.partial_delivery = {
+        accepted = true,
+        at = util.now_iso(),
+        done_ids = util.deepcopy(stats.done_ids),
+        skipped_ids = util.deepcopy(stats.skipped_ids),
+        reason = accept_note or st.waiting_reason,
+      }
+      st.warnings[#st.warnings + 1] = string.format(
+        "用户已接受部分交付（已完成 %d/%d，跳过: %s）",
+        stats.done, stats.total, table.concat(stats.skipped_ids, ", ")
+      )
+      state.clear_waiting(st)
+      state.record_event(st, "delivery_accepted", "user accepted partial_delivery (skipped: " .. table.concat(stats.skipped_ids, ", ") .. ")")
+    elseif wk == "acceptance_failed" then
+      local acc = type(st.acceptance) == "table" and st.acceptance or {}
+      if acc.status == "branch_error" then
+        error("cannot accept acceptance_failed caused by clone branch/worktree mismatch; fix clone and run action=retry", 0)
+      end
+      local baseline_sha = (type(acc.branch_sha) == "string" and acc.branch_sha ~= "") and acc.branch_sha or cur_sha
+      if not delivery.is_full_commit_sha(baseline_sha) then
+        error("cannot accept acceptance_failed without a valid fixed commit SHA; run action=retry", 0)
+      end
+      if st.is_git ~= false and st.cloned and st.clone_dir and util.file_exists(util.join_path(st.clone_dir, ".git")) then
+        local resolved_base = git.ref_sha(st.clone_dir, baseline_sha)
+        if resolved_base ~= baseline_sha then
+          error("cannot accept acceptance_failed: baseline SHA does not resolve to itself; run action=retry", 0)
+        end
+      end
+      st.delivery_acceptances.acceptance_failed = {
+        accepted = true,
+        at = util.now_iso(),
+        branch_sha = baseline_sha,
+        status = acc.status or "failed",
+        exit_code = acc.exit_code,
+        timed_out = acc.timed_out == true,
+        error = acc.error,
+        reason = accept_note or st.waiting_reason,
+      }
+      st.warnings[#st.warnings + 1] = "用户已接受全量验收测试失败现状并继续交付: " .. tostring(accept_note or st.waiting_reason or "")
+      state.clear_waiting(st)
+      state.record_event(st, "delivery_accepted", "user accepted acceptance_failed gate")
+    elseif wk == "summary_failed" then
+      st.delivery_acceptances.summary_failed = {
+        accepted = true,
+        at = util.now_iso(),
+        branch_sha = cur_sha,
+        reason = accept_note or st.waiting_reason,
+      }
+      st.warnings[#st.warnings + 1] = "用户已接受缺少汇总报告现状并继续交付: " .. tostring(accept_note or st.waiting_reason or "")
+      st.stage = "summary"
+      state.clear_waiting(st)
+      state.record_event(st, "delivery_accepted", "user accepted summary_failed gate")
+    else
+      error("action=accept is only supported for partial_delivery, acceptance_failed, or summary_failed gates (current: " .. tostring(wk or "none") .. ")", 0)
+    end
+    must(save_control(rdir, st))
+    return {
+      ok = true,
+      action = "accept",
+      accepted_gate = wk,
+      delivery_acceptances = st.delivery_acceptances,
+    }
 
   elseif action == "escalate" then
     local t = task_id and st.tasks[task_id] or error("no waiting task to escalate", 0)
@@ -1542,6 +2043,10 @@ elseif cmd == "resolve" then
     })
     t.escalated_block_id = pane.block_id
     t.escalated_meta_path = esc_meta
+    -- Interactive takeover invalidates any stale budget-blocked review/triage step;
+    -- exiting escalation will re-verify and start fresh review from the edited worktree.
+    t.budget_blocked_run = nil
+    t.needs_reverify = nil
     state.record_event(st, "escalate", "opened interactive escalation pane for " .. task_id, { block_id = pane.block_id })
     must(save_control(rdir, st))
     return { ok = true, block_id = pane.block_id, task_id = task_id }
@@ -1550,6 +2055,11 @@ elseif cmd == "resolve" then
     local blocked_downstream = {}
     if task_id and st.tasks[task_id] then
       st.tasks[task_id].status = "skipped"
+      st.tasks[task_id].budget_blocked_run = nil
+      st.tasks[task_id].needs_reverify = nil
+      st.tasks[task_id].pending_rework_context = nil
+      st.tasks[task_id].current_brief_context = nil
+      st.tasks[task_id].current_brief_round = nil
       state.clear_waiting(st, task_id)
       state.record_event(st, "skip", "skipped " .. task_id)
       for _, tid in ipairs(st.task_order or {}) do
@@ -1591,17 +2101,38 @@ elseif cmd == "resolve" then
     for _, tid in ipairs(st.task_order or {}) do
       local t = st.tasks[tid]
       if t and t.status == "waiting" and t.waiting_kind == "spec_change" then
-        local rnd = tonumber(t.round) or 1
+        local rnd = math.max(1, tonumber(t.spec_change_round or t.round) or 1)
         local tdir = state.task_dir(rdir, tid)
         local tri_path = util.join_path(tdir, string.format("triage-%d.json", rnd))
         local rev_path = util.join_path(tdir, string.format("review-%d.json", rnd))
-        local marker = "<!-- rework-after-spec-change-r" .. tostring(rnd) .. " -->"
-        if util.file_exists(tri_path) and not tostring(t.description or ""):find(marker, 1, true) then
-          t.description = tostring(t.description or "") .. string.format(
-            "\n\n%s\n## 返工要求（Spec 修订后续做 Round %d）\n请重新阅读最新 Spec `%s`、上一轮审查 `%s` 与裁决 `%s`，在当前保留的 worktree 基础上修复全部 `fix` 与 `needs_spec_change` 条目并重跑全量 `accept_cmd`。",
-            marker, rnd + 1, tostring(st.spec_path or ""), rev_path, tri_path
-          )
+        local res_path = t.spec_change_result_path or util.join_path(tdir, string.format("result-%d.md", rnd))
+        local test_log = t.spec_change_test_log or util.join_path(tdir, string.format("test-%d.log", rnd))
+
+        local ctx_lines = {
+          string.format("Spec / Plan 已修订后继续执行（接续 Round %d -> Round %d）：", rnd, rnd + 1),
+          "- 最新 Spec: `" .. tostring(st.spec_path or "") .. "`",
+        }
+        if t.spec_change_result_path or util.file_exists(res_path) then
+          ctx_lines[#ctx_lines + 1] = "- 上一轮结果报告: `" .. res_path .. "`"
         end
+        if t.spec_change_test_log or util.file_exists(test_log) then
+          ctx_lines[#ctx_lines + 1] = "- 上一轮测试日志: `" .. test_log .. "`"
+        end
+        if util.file_exists(tri_path) then
+          ctx_lines[#ctx_lines + 1] = "- 上一轮审查: `" .. rev_path .. "`"
+          ctx_lines[#ctx_lines + 1] = "- 上一轮裁决: `" .. tri_path .. "`"
+        end
+        if type(t.spec_change_notice) == "string" and t.spec_change_notice ~= "" then
+          ctx_lines[#ctx_lines + 1] = "- 上一轮上报的 NEEDS_SPEC_CHANGE: " .. t.spec_change_notice
+        end
+        ctx_lines[#ctx_lines + 1] = "请基于当前保留的 worktree 和更新后的 Spec/Owns 继续完成任务并重跑全量 `accept_cmd`。"
+        t.pending_rework_context = table.concat(ctx_lines, "\n")
+
+        t.spec_change_notice = nil
+        t.spec_change_round = nil
+        t.spec_change_result_path = nil
+        t.spec_change_test_log = nil
+        t.needs_reverify = nil
         t.status = "pending"
         t.error_signatures = {}
         state.clear_waiting(st, tid)
@@ -1626,10 +2157,65 @@ elseif cmd == "resolve" then
   elseif action == "pause" then
     st.freeze_dispatch = true
     st.freeze_reason = args.reason or "paused by human"
+    clear_pending_push_on_control_change(st)
     state.set_waiting(st, "paused", st.freeze_reason, { "unfreeze", "abort" }, nil)
     handoff.append_live_feed(rdir, "paused", st.freeze_reason)
     must(save_control(rdir, st))
     return { ok = true, paused = true, freeze_dispatch = true, reason = st.freeze_reason }
+
+  elseif action == "extend_budget" then
+    local add_inv = (cfg.settings and tonumber(cfg.settings.max_total_invocations)) or 0
+    local add_sec = (cfg.settings and tonumber(cfg.settings.max_run_seconds)) or 0
+    if type(st.budget_bonus) ~= "table" then
+      st.budget_bonus = { invocations = 0, seconds = 0 }
+    end
+    if add_inv > 0 then
+      st.budget_bonus.invocations = (tonumber(st.budget_bonus.invocations) or 0) + add_inv
+    end
+    if add_sec > 0 then
+      st.budget_bonus.seconds = (tonumber(st.budget_bonus.seconds) or 0) + add_sec
+    end
+
+    local resumed = {}
+    for _, tid in ipairs(st.task_order or {}) do
+      local t = st.tasks[tid]
+      if t
+        and not (t.escalated_block_id and t.escalated_block_id ~= "")
+        and t.waiting_human == true
+        and t.waiting_kind == "budget"
+      then
+        if t.budget_blocked_run ~= nil or t.needs_reverify == true then
+          -- Keep status="waiting" (non-pending) with waiting_human=false so daemon resumes
+          -- the exact blocked step (or re-verifies after a plan update) without restarting coding.
+          t.status = "waiting"
+        elseif t.status == "waiting" then
+          t.status = "pending"
+        end
+        state.clear_waiting(st, tid)
+        resumed[#resumed + 1] = tid
+      end
+    end
+    if st.waiting_human and st.waiting_kind == "budget" then
+      state.clear_waiting(st)
+    end
+
+    local eff_inv = add_inv > 0 and (add_inv + (tonumber(st.budget_bonus.invocations) or 0)) or 0
+    local eff_sec = add_sec > 0 and (add_sec + (tonumber(st.budget_bonus.seconds) or 0)) or 0
+    state.record_event(
+      st,
+      "extend_budget",
+      string.format("extended budget (+%d invocations, +%ds active runtime -> %d/%ds)", add_inv, add_sec, eff_inv, eff_sec),
+      { budget_bonus = util.deepcopy(st.budget_bonus), resumed = resumed }
+    )
+    must(save_control(rdir, st))
+    return {
+      ok = true,
+      action = "extend_budget",
+      budget_bonus = st.budget_bonus,
+      effective_max_invocations = eff_inv,
+      effective_max_run_seconds = eff_sec,
+      resumed = resumed,
+    }
 
   elseif action == "pause_conductor" then
     local cprof = st.overrides.discuss or (cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
@@ -1637,6 +2223,7 @@ elseif cmd == "resolve" then
     st.conductor_profile_locked = cprof
     st.freeze_dispatch = true
     st.freeze_reason = args.reason or ("conductor '" .. cprof .. "' paused for quota recovery (draining active workers, switch locked)")
+    clear_pending_push_on_control_change(st)
     state.set_waiting(st, "conductor_quota", st.freeze_reason, { "resume_conductor", "abort" }, nil)
     handoff.append_live_feed(rdir, "conductor_quota", st.freeze_reason)
     must(save_control(rdir, st))
@@ -1662,6 +2249,17 @@ elseif cmd == "resolve" then
 
   elseif action == "abort" then
     st.stage = "aborted"
+    st.budget_blocked_run = nil
+    clear_pending_push_on_control_change(st)
+    for _, tid in ipairs(st.task_order or {}) do
+      if st.tasks[tid] then
+        st.tasks[tid].budget_blocked_run = nil
+        st.tasks[tid].needs_reverify = nil
+        st.tasks[tid].pending_rework_context = nil
+        st.tasks[tid].current_brief_context = nil
+        st.tasks[tid].current_brief_round = nil
+      end
+    end
     state.clear_waiting(st)
     state.record_event(st, "abort", "run aborted by human")
     must(save_control(rdir, st))
@@ -1673,21 +2271,245 @@ elseif cmd == "resolve" then
 elseif cmd == "push-back" then
   local rdir = resolve_run_dir()
   local st = must(state.load(rdir))
+  local initial_seq = tonumber(st.control_seq) or 0
   if st.is_git == false then
     error("discussion-only run (non-git directory): nothing to push back", 0)
   end
-  if st.stage == "done" and st.pushed_back and (not st.clone_dir or not util.file_exists(util.join_path(st.clone_dir, ".git"))) then
-    return { ok = true, already_pushed = true, branch = st.branch, origin_repo = st.origin_repo, run_dir = rdir }
+  if st.stage == "aborted" then
+    -- F018: Refused push-back MUST NOT mutate state.json, clone, or origin_repo.
+    error("refused push-back (delivery gate not satisfied):\n- 需求已被终止 (stage=aborted)", 0)
   end
-  if not st.cloned or not st.clone_dir then
-    error("not cloned yet; approve plan and run tasks before push-back", 0)
+  if st.stage == "done" and st.pushed_back then
+    -- Already completed & pushed: idempotently return success without inspecting or re-pushing clone.
+    return {
+      ok = true,
+      already_pushed = true,
+      branch = st.branch,
+      pushed_sha = st.pushed_sha,
+      origin_repo = st.origin_repo,
+      run_dir = rdir,
+    }
   end
-  must(git.push_back_to_origin(st.clone_dir, st.branch))
-  st.pushed_back = true
-  st.stage = "done"
-  state.clear_waiting(st)
-  state.record_event(st, "pushed_back", "pushed branch " .. st.branch .. " to origin repo " .. st.origin_repo)
-  must(save_control(rdir, st))
+
+  local function finalize_manual_push(target_sha, recovered)
+    st.pushed_back = true
+    st.pushed_sha = target_sha
+    st.pending_push_sha = nil
+    st.pending_push_token = nil
+    st.pending_push_owner = nil
+    st.landed_push_sha = nil
+    st.completed_epoch = st.completed_epoch or os.time()
+    st.stage = "done"
+    state.clear_waiting(st)
+
+    local control_changed = nil
+    local ok_fin_save, err_fin_save = state.save(rdir, st, {
+      is_control = true,
+      require_lock = true,
+      before_write = function(_, disk_st)
+        if disk_st.stage == "done" and disk_st.pushed_back == true then
+          disk_st.pushed_sha = disk_st.pushed_sha or target_sha
+          disk_st.pending_push_sha = nil
+          disk_st.pending_push_token = nil
+          disk_st.pending_push_owner = nil
+          disk_st.landed_push_sha = nil
+          return true, nil, disk_st
+        end
+        local ok_fin, fin_reasons = delivery.can_finalize_landed_push(cfg, rdir, disk_st, target_sha)
+        if not ok_fin then
+          control_changed = {
+            stage = disk_st.stage,
+            reasons = fin_reasons or {},
+          }
+          if disk_st.pending_push_sha == target_sha then
+            disk_st.pending_push_sha = nil
+            disk_st.pending_push_token = nil
+            disk_st.pending_push_owner = nil
+          end
+          disk_st.landed_push_sha = target_sha
+          state.record_event(
+            disk_st,
+            "push_landed_control_changed",
+            string.format(
+              "branch %s (%s) already landed on origin_repo, but concurrent control state prevented marking done: %s",
+              tostring(disk_st.branch),
+              tostring(target_sha):sub(1, 12),
+              table.concat(fin_reasons or {}, "; ")
+            )
+          )
+          return true, nil, disk_st
+        end
+        disk_st.pushed_back = true
+        disk_st.pushed_sha = target_sha
+        disk_st.pending_push_sha = nil
+        disk_st.pending_push_token = nil
+        disk_st.pending_push_owner = nil
+        disk_st.landed_push_sha = nil
+        disk_st.completed_epoch = disk_st.completed_epoch or os.time()
+        disk_st.stage = "done"
+        state.clear_waiting(disk_st)
+        local ev_msg = recovered
+          and ("recovered already-pushed branch " .. tostring(disk_st.branch) .. " (" .. target_sha:sub(1, 12) .. ") on origin repo " .. tostring(disk_st.origin_repo))
+          or ("pushed branch " .. tostring(disk_st.branch) .. " (" .. target_sha:sub(1, 12) .. ") to origin repo " .. tostring(disk_st.origin_repo))
+        state.record_event(disk_st, "pushed_back", ev_msg)
+        return true, nil, disk_st
+      end,
+    })
+    if not ok_fin_save then
+      error("push landed on origin_repo but failed to persist final state: " .. tostring(err_fin_save), 0)
+    end
+    if control_changed then
+      error(
+        "refused marking done after concurrent control update (commit " .. target_sha:sub(1, 12)
+        .. " already landed on origin_repo; control state preserved):\n- "
+        .. table.concat(control_changed.reasons, "\n- "),
+        0
+      )
+    end
+    return true
+  end
+
+  -- Reconcile prior pending_push_sha ONLY if it already landed on origin_repo AND current state still passes delivery gate!
+  -- F018: If the delivery gate is NOT satisfied, refuse WITHOUT modifying state.json.
+  if type(st.pending_push_sha) == "string" and st.pending_push_sha ~= "" and st.origin_repo and st.branch then
+    local pending_sha = st.pending_push_sha
+    local orig_sha = git.ref_sha(st.origin_repo, "refs/heads/" .. st.branch)
+    if orig_sha and orig_sha == pending_sha then
+      local ok_rec, rec_reasons = delivery.can_finalize_landed_push(cfg, rdir, st, pending_sha)
+      if not ok_rec then
+        error("refused push-back (delivery gate not satisfied):\n- " .. table.concat(rec_reasons or {}, "\n- "), 0)
+      end
+      finalize_manual_push(pending_sha, true)
+      return { ok = true, already_pushed = true, recovered = true, branch = st.branch, pushed_sha = pending_sha, origin_repo = st.origin_repo, run_dir = rdir }
+    end
+  end
+
+  local ok_del, reasons, detail = delivery.check(cfg, rdir, st)
+  if not ok_del then
+    error("refused push-back (delivery gate not satisfied):\n- " .. table.concat(reasons, "\n- "), 0)
+  end
+  local target_sha = detail and detail.target_sha
+  if type(target_sha) ~= "string" or target_sha == "" then
+    error("refused push-back: failed to resolve verified target commit SHA for " .. tostring(st.branch), 0)
+  end
+  if type(st.origin_repo) ~= "string" or util.trim(st.origin_repo) == "" then
+    error("refused push-back: missing verified local origin_repo", 0)
+  end
+
+  -- If the exact verified target_sha already landed on origin_repo from an earlier frozen/interrupted push,
+  -- complete cleanly without running git push again.
+  if st.landed_push_sha == target_sha then
+    local already_orig = git.ref_sha(st.origin_repo, "refs/heads/" .. st.branch)
+    if already_orig and already_orig == target_sha then
+      finalize_manual_push(target_sha, true)
+      return { ok = true, already_pushed = true, recovered = true, branch = st.branch, target_sha = target_sha, pushed_sha = target_sha, origin_repo = st.origin_repo, run_dir = rdir }
+    end
+  end
+
+  -- Atomically verify under write lock that control_seq has not changed, no other LIVE push is in progress,
+  -- and latest disk state still passes delivery.check for the exact same target_sha before persisting pending_push_sha.
+  local push_token = delivery.new_push_token("manual")
+  local push_owner = delivery.make_push_owner("manual")
+  st.pending_push_sha = target_sha
+  st.pending_push_token = push_token
+  st.pending_push_owner = push_owner
+  local landed_in_lock_sha = nil
+  local ok_pre, err_pre = state.save(rdir, st, {
+    is_control = true,
+    require_lock = true,
+    expected_control_seq = initial_seq,
+    before_write = function(_, disk_st)
+      if type(disk_st) ~= "table" then
+        return false, "missing disk state"
+      end
+      if disk_st.stage == "aborted" then
+        return false, "run was aborted concurrently"
+      end
+      if disk_st.stage == "done" and disk_st.pushed_back == true then
+        return false, "run was already pushed concurrently"
+      end
+      if type(disk_st.pending_push_sha) == "string" and disk_st.pending_push_sha ~= "" then
+        local cur_pinfo = delivery.inspect_pending_push(cfg, disk_st)
+        if cur_pinfo.active then
+          return false, "another push-back is already in progress"
+        end
+        local cur_orig = disk_st.origin_repo and disk_st.branch
+          and git.ref_sha(disk_st.origin_repo, "refs/heads/" .. disk_st.branch)
+          or nil
+        if cur_orig and cur_orig == disk_st.pending_push_sha then
+          landed_in_lock_sha = disk_st.pending_push_sha
+          return false, "prior pending push already landed on origin_repo"
+        end
+      end
+      local ok_disk, r_disk, d_disk = delivery.check(cfg, rdir, disk_st, { ignore_pending_push = true })
+      if not ok_disk then
+        return false, "concurrent state change invalidated delivery: " .. table.concat(r_disk or {}, "; ")
+      end
+      if not d_disk or d_disk.target_sha ~= target_sha then
+        return false, "demand branch target_sha changed concurrently before push"
+      end
+      disk_st.pending_push_sha = target_sha
+      disk_st.pending_push_token = push_token
+      disk_st.pending_push_owner = push_owner
+      return true, nil, disk_st
+    end,
+  })
+  if not ok_pre then
+    if landed_in_lock_sha then
+      local ok_rec, rec_reasons = delivery.can_finalize_landed_push(cfg, rdir, assert(state.load(rdir)), landed_in_lock_sha)
+      if ok_rec then
+        finalize_manual_push(landed_in_lock_sha, true)
+        return { ok = true, already_pushed = true, recovered = true, branch = st.branch, pushed_sha = landed_in_lock_sha, origin_repo = st.origin_repo, run_dir = rdir }
+      end
+      error("refused push-back (delivery gate not satisfied):\n- " .. table.concat(rec_reasons or {}, "\n- "), 0)
+    end
+    error("refused push-back: " .. tostring(err_pre), 0)
+  end
+
+  local function release_own_pending_push()
+    pcall(state.save, rdir, st, {
+      is_control = true,
+      require_lock = true,
+      before_write = function(_, disk_st)
+        if disk_st.pending_push_token == push_token or (disk_st.pending_push_token == nil and disk_st.pending_push_sha == target_sha) then
+          disk_st.pending_push_sha = nil
+          disk_st.pending_push_token = nil
+          disk_st.pending_push_owner = nil
+        end
+        return true, nil, disk_st
+      end,
+    })
+  end
+
+  -- Re-read authoritative disk state immediately before calling git push so any concurrent
+  -- freeze/abort/CR/plan update that arrived right after pre-push save cancels git push cleanly.
+  local fresh_st, fresh_err = state.load(rdir)
+  if not fresh_st then
+    error("refused push-back: failed to re-read state.json before push: " .. tostring(fresh_err), 0)
+  end
+  if fresh_st.pending_push_sha ~= target_sha or fresh_st.pending_push_token ~= push_token then
+    error("refused push-back: push reservation was superseded or cancelled by concurrent control update", 0)
+  end
+  local ok_f, r_f, d_f = delivery.check(cfg, rdir, fresh_st, { ignore_pending_push = true })
+  if not ok_f or not d_f or d_f.target_sha ~= target_sha then
+    release_own_pending_push()
+    error("refused push-back: concurrent state change before push: " .. table.concat(r_f or { "target_sha changed" }, "; "), 0)
+  end
+
+  local pb_ok, pb_err = git.push_back_to_origin(st.clone_dir, st.branch, target_sha, st.origin_repo)
+  local orig_sha = st.origin_repo and git.ref_sha(st.origin_repo, "refs/heads/" .. st.branch) or nil
+  if not (orig_sha and orig_sha == target_sha) then
+    release_own_pending_push()
+    local fail_reason = pb_ok
+      and string.format(
+        "push-back verification failed: origin_repo refs/heads/%s is %s (expected %s)",
+        tostring(st.branch), tostring(orig_sha), tostring(target_sha)
+      )
+      or tostring(pb_err)
+    error(fail_reason, 0)
+  end
+
+  finalize_manual_push(target_sha, false)
   if not args.skip_prompt and cfg.settings and cfg.settings.auto_prompt_on_complete ~= false then
     local rex_bin = (os.getenv("HOME") or "") .. "/.local/bin/rex"
     if not util.file_exists(rex_bin) then rex_bin = "rex" end
@@ -1695,7 +2517,7 @@ elseif cmd == "push-back" then
       rex.exec.start({ rex_bin, "do", "wf_cleanup_prompt", "run_dir=" .. rdir }, { detach = true })
     end)
   end
-  return { ok = true, branch = st.branch, origin_repo = st.origin_repo, run_dir = rdir }
+  return { ok = true, branch = st.branch, target_sha = target_sha, pushed_sha = target_sha, origin_repo = st.origin_repo, run_dir = rdir }
 
 elseif cmd == "cleanup" then
   local rdir = util.normalize_path(resolve_run_dir())

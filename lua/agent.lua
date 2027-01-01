@@ -372,125 +372,413 @@ function M.build_interactive_cmd(profile, opts)
   return argv
 end
 
--- Extract session ID + final text/structured output from tool raw log
+local function is_codex_stream_event(obj)
+  if type(obj) ~= "table" or type(obj.type) ~= "string" then return false end
+  local tp = obj.type
+  return tp == "error"
+    or util.starts_with(tp, "thread.")
+    or util.starts_with(tp, "turn.")
+    or util.starts_with(tp, "item.")
+end
+
+local function is_claude_stream_event(obj)
+  if type(obj) ~= "table" or type(obj.type) ~= "string" then return false end
+  local tp = obj.type
+  return tp == "system"
+    or tp == "assistant"
+    or tp == "user"
+    or tp == "result"
+    or tp == "error"
+    or tp == "stream_event"
+end
+
+local function decode_single_json_object(raw_log)
+  if type(raw_log) ~= "string" then return nil end
+  local trimmed = util.trim(raw_log)
+  if trimmed == "" or trimmed:sub(1, 1) ~= "{" or trimmed:sub(-1) ~= "}" then
+    return nil
+  end
+  local dok, obj = pcall(rex.json.decode, trimmed)
+  if dok and type(obj) == "table" then
+    return obj
+  end
+  return nil
+end
+
+local function is_claude_single_envelope(obj)
+  if type(obj) ~= "table" then return false end
+  return obj.is_error ~= nil
+    or obj.structured_output ~= nil
+    or type(obj.result) == "string"
+    or (type(obj.session_id) == "string" and obj.session_id ~= "")
+end
+
+local function is_agy_single_envelope(obj)
+  if type(obj) ~= "table" then return false end
+  return (type(obj.conversation_id) == "string" and obj.conversation_id ~= "")
+    or (type(obj.session_id) == "string" and obj.session_id ~= "")
+    or obj.structured_output ~= nil
+    or type(obj.response) == "string"
+end
+
+local function extract_error_string(v, fallback)
+  if type(v) == "string" and util.trim(v) ~= "" then
+    return util.trim(v)
+  elseif type(v) == "table" then
+    if type(v.message) == "string" and util.trim(v.message) ~= "" then
+      return util.trim(v.message)
+    elseif type(v.error) == "string" and util.trim(v.error) ~= "" then
+      return util.trim(v.error)
+    elseif type(v.type) == "string" and util.trim(v.type) ~= "" then
+      return util.trim(v.type)
+    elseif #v > 0 then
+      local parts = {}
+      for _, item in ipairs(v) do
+        parts[#parts + 1] = tostring(item)
+      end
+      return table.concat(parts, "; ")
+    end
+  end
+  return fallback
+end
+
+local function maybe_extract_structured(text)
+  if type(text) ~= "string" or util.trim(text) == "" then return nil end
+  local maybe = util.extract_json(text)
+  if type(maybe) == "table" then return maybe end
+  return nil
+end
+
+-- Extract session ID + final text/structured output + terminal ok/error status from tool raw log.
+-- Strict terminal validation when stream events are present:
+--   - agy: requires `result.status == "SUCCESS"`
+--   - claude: requires `type == "result"` and not `is_error`
+--   - codex: requires `turn.completed` or a non-empty output file (and no unrecovered error terminal)
+-- When no stream events appear in raw_log, keeps legacy plain-text / single-object fallback.
 function M.parse_output(tool, raw_log, output_file, fallback_session_id)
   local session_id = fallback_session_id
+  local file_text = nil
   local result_text = nil
   local structured = nil
+  local ok_out = true
+  local err_out = nil
 
   if output_file and util.file_exists(output_file) then
     local ftext = util.read_file(output_file)
     if ftext and util.trim(ftext) ~= "" then
-      result_text = ftext
+      file_text = ftext
     end
   end
 
   if type(raw_log) ~= "string" then
-    return { session_id = session_id, text = result_text, structured = structured }
+    if file_text then
+      return {
+        ok = true,
+        error = nil,
+        session_id = session_id,
+        text = file_text,
+        structured = maybe_extract_structured(file_text),
+      }
+    end
+    return {
+      ok = false,
+      error = "empty output",
+      session_id = session_id,
+      text = nil,
+      structured = nil,
+    }
   end
 
   if tool == "codex" then
+    local saw_stream = false
+    local saw_turn_completed = false
+    local saw_error = false
+    local stream_err = nil
     local last_agent_msg = nil
+
     for _, line in ipairs(util.split_lines(raw_log)) do
       local t = util.trim(line)
       if t:sub(1, 1) == "{" then
-        local obj = rex.json.decode(t)
-        if type(obj) == "table" then
-          if obj.type == "thread.started" and obj.thread_id then
+        local dok, obj = pcall(rex.json.decode, t)
+        if dok and type(obj) == "table" then
+          if is_codex_stream_event(obj) then
+            saw_stream = true
+          end
+          if obj.type == "thread.started" and obj.thread_id and obj.thread_id ~= "" then
             session_id = obj.thread_id
           elseif obj.type == "item.completed" and type(obj.item) == "table" then
             if obj.item.type == "agent_message" and type(obj.item.text) == "string" then
               last_agent_msg = obj.item.text
             end
+          elseif obj.type == "turn.completed" then
+            saw_turn_completed = true
+            saw_error = false
+            stream_err = nil
+          elseif obj.type == "turn.failed" then
+            saw_error = true
+            saw_turn_completed = false
+            stream_err = extract_error_string(obj.error or obj.message, "codex turn.failed")
+          elseif obj.type == "error" then
+            saw_error = true
+            saw_turn_completed = false
+            stream_err = extract_error_string(obj.error or obj.message, "codex stream error")
           end
         end
       end
     end
-    if not result_text and last_agent_msg then
-      result_text = last_agent_msg
+
+    if saw_stream then
+      if saw_error and not saw_turn_completed then
+        ok_out = false
+        err_out = stream_err or "codex stream failed"
+        result_text = nil
+        structured = nil
+      elseif saw_turn_completed then
+        ok_out = true
+        result_text = file_text or last_agent_msg or ""
+        structured = maybe_extract_structured(result_text)
+      elseif file_text then
+        ok_out = true
+        result_text = file_text
+        structured = maybe_extract_structured(file_text)
+      else
+        ok_out = false
+        err_out = "codex stream ended without turn.completed or output file"
+        result_text = nil
+        structured = nil
+      end
+    else
+      ok_out = true
+      result_text = file_text or raw_log
+      structured = maybe_extract_structured(result_text)
     end
 
   elseif tool == "claude" then
     -- Supports both single-object JSON and `--output-format stream-json --verbose` NDJSON
-    local last_text = nil
+    local saw_stream = false
+    local saw_result = false
+    local terminal_ok = false
+    local terminal_err = nil
+    local terminal_text = nil
+    local terminal_structured = nil
+    local assistant_text = nil
+    local assistant_structured = nil
+
     for _, line in ipairs(util.split_lines(raw_log)) do
       local t = util.trim(line)
       if t:sub(1, 1) == "{" then
-        local ok, obj = pcall(rex.json.decode, t)
-        if ok and type(obj) == "table" then
-          if obj.session_id and obj.session_id ~= "" then session_id = obj.session_id end
-          if obj.structured_output ~= nil then structured = obj.structured_output end
-          if type(obj.result) == "string" and not result_text then
-            result_text = obj.result
+        local dok, obj = pcall(rex.json.decode, t)
+        if dok and type(obj) == "table" and is_claude_stream_event(obj) then
+          saw_stream = true
+          if obj.session_id and obj.session_id ~= "" then
+            session_id = obj.session_id
           end
+
           if obj.type == "assistant" and type(obj.message) == "table" and type(obj.message.content) == "table" then
             for _, c in ipairs(obj.message.content) do
               if type(c) == "table" then
                 if c.type == "text" and type(c.text) == "string" and util.trim(c.text) ~= "" then
-                  last_text = c.text
-                elseif c.type == "tool_use" and c.name == "StructuredOutput" and type(c.input) == "table" and structured == nil then
-                  structured = c.input
+                  assistant_text = c.text
+                elseif c.type == "tool_use" and c.name == "StructuredOutput" and type(c.input) == "table" then
+                  assistant_structured = c.input
                 end
               end
             end
+          elseif obj.type == "result" then
+            saw_result = true
+            local is_err_subtype = type(obj.subtype) == "string"
+              and (obj.subtype == "error" or util.starts_with(obj.subtype, "error"))
+            if obj.is_error == true or is_err_subtype then
+              terminal_ok = false
+              terminal_err = extract_error_string(obj.error or obj.errors or obj.result, "claude result error")
+              terminal_text = nil
+              terminal_structured = nil
+            else
+              terminal_ok = true
+              terminal_err = nil
+              if obj.structured_output ~= nil then
+                terminal_structured = obj.structured_output
+              end
+              if type(obj.result) == "string" then
+                terminal_text = obj.result
+              end
+            end
+          elseif obj.type == "error" then
+            saw_result = true
+            terminal_ok = false
+            terminal_err = extract_error_string(obj.error or obj.message, "claude stream error")
+            terminal_text = nil
+            terminal_structured = nil
           end
         end
       end
     end
-    if not result_text and last_text then result_text = last_text end
-    if not structured and not result_text then
-      local obj = util.extract_json(raw_log)
-      if type(obj) == "table" then
-        if obj.session_id then session_id = obj.session_id end
-        if obj.structured_output ~= nil then structured = obj.structured_output end
-        if type(obj.result) == "string" then result_text = obj.result end
+
+    if saw_stream then
+      if saw_result and terminal_ok then
+        ok_out = true
+        structured = terminal_structured
+        if structured == nil then
+          structured = assistant_structured
+        end
+        if type(terminal_text) == "string" and util.trim(terminal_text) ~= "" then
+          result_text = terminal_text
+        elseif structured ~= nil then
+          result_text = terminal_text or ""
+        else
+          result_text = file_text or assistant_text or terminal_text or ""
+        end
+        if structured == nil then
+          structured = maybe_extract_structured(result_text)
+        end
+      else
+        ok_out = false
+        err_out = terminal_err or "claude stream ended without non-error result event"
+        result_text = nil
+        structured = nil
+      end
+    else
+      local single_obj = decode_single_json_object(raw_log)
+      if single_obj and is_claude_single_envelope(single_obj) then
+        if single_obj.session_id and single_obj.session_id ~= "" then session_id = single_obj.session_id end
+        local is_err_subtype = type(single_obj.subtype) == "string"
+          and (single_obj.subtype == "error" or util.starts_with(single_obj.subtype, "error"))
+        if single_obj.is_error == true or is_err_subtype then
+          ok_out = false
+          err_out = extract_error_string(single_obj.error or single_obj.errors or single_obj.result, "claude is_error=true")
+          result_text = nil
+          structured = nil
+        else
+          ok_out = true
+          if single_obj.structured_output ~= nil then structured = single_obj.structured_output end
+          if type(single_obj.result) == "string" then
+            result_text = single_obj.result
+          else
+            result_text = file_text or ""
+          end
+          if structured == nil then
+            structured = maybe_extract_structured(result_text)
+          end
+        end
+      else
+        ok_out = true
+        result_text = file_text or raw_log
+        structured = maybe_extract_structured(result_text)
       end
     end
 
   elseif tool == "agy" then
     -- Supports both single-object JSON and `--output-format stream-json` NDJSON (`{"event":"result","result":{...}}`)
+    local saw_stream = false
+    local terminal_ok = false
+    local terminal_err = nil
+    local terminal_text = nil
+    local terminal_structured = nil
+
     for _, line in ipairs(util.split_lines(raw_log)) do
       local t = util.trim(line)
       if t:sub(1, 1) == "{" then
-        local ok, obj = pcall(rex.json.decode, t)
-        if ok and type(obj) == "table" then
+        local dok, obj = pcall(rex.json.decode, t)
+        if dok and type(obj) == "table" and type(obj.event) == "string" then
+          saw_stream = true
           if obj.conversation_id and obj.conversation_id ~= "" then session_id = obj.conversation_id end
           if obj.session_id and obj.session_id ~= "" then session_id = obj.session_id end
-          local payload = (obj.event == "result" and type(obj.result) == "table") and obj.result or obj
-          if payload.conversation_id and payload.conversation_id ~= "" then session_id = payload.conversation_id end
-          if payload.session_id and payload.session_id ~= "" then session_id = payload.session_id end
-          if payload.structured_output ~= nil then structured = payload.structured_output end
-          if type(payload.response) == "string" and payload.response ~= "" and not result_text then
-            result_text = payload.response
-          elseif type(payload.result) == "string" and payload.result ~= "" and not result_text then
-            result_text = payload.result
-          elseif type(payload.text) == "string" and payload.text ~= "" and not result_text then
-            result_text = payload.text
+
+          if obj.event == "result" and type(obj.result) == "table" then
+            local payload = obj.result
+            if payload.conversation_id and payload.conversation_id ~= "" then session_id = payload.conversation_id end
+            if payload.session_id and payload.session_id ~= "" then session_id = payload.session_id end
+            if payload.status == "SUCCESS" then
+              terminal_ok = true
+              terminal_err = nil
+              terminal_structured = payload.structured_output
+              if type(payload.response) == "string" then
+                terminal_text = payload.response
+              elseif type(payload.result) == "string" then
+                terminal_text = payload.result
+              elseif type(payload.text) == "string" then
+                terminal_text = payload.text
+              else
+                terminal_text = ""
+              end
+            else
+              terminal_ok = false
+              terminal_err = extract_error_string(
+                payload.error,
+                "agy result status=" .. tostring(payload.status)
+              )
+              terminal_text = nil
+              terminal_structured = nil
+            end
+          elseif obj.event == "error" then
+            terminal_ok = false
+            terminal_err = extract_error_string(
+              obj.error or (type(obj.result) == "table" and obj.result.error),
+              "agy stream error"
+            )
+            terminal_text = nil
+            terminal_structured = nil
           end
         end
       end
     end
-    if not structured and not result_text then
-      local obj = util.extract_json(raw_log)
-      if type(obj) == "table" then
-        if obj.conversation_id then session_id = obj.conversation_id end
-        if obj.structured_output ~= nil then structured = obj.structured_output end
-        if type(obj.response) == "string" then result_text = obj.response end
+
+    if saw_stream then
+      if terminal_ok then
+        ok_out = true
+        structured = terminal_structured
+        result_text = terminal_text or file_text or ""
+        if structured == nil then
+          structured = maybe_extract_structured(result_text)
+        end
+      else
+        ok_out = false
+        err_out = terminal_err or "agy stream ended without result.status=SUCCESS"
+        result_text = nil
+        structured = nil
+      end
+    else
+      local single_obj = decode_single_json_object(raw_log)
+      if single_obj and is_agy_single_envelope(single_obj) then
+        if single_obj.conversation_id and single_obj.conversation_id ~= "" then session_id = single_obj.conversation_id end
+        if single_obj.session_id and single_obj.session_id ~= "" then session_id = single_obj.session_id end
+        if single_obj.status ~= nil and single_obj.status ~= "SUCCESS" then
+          ok_out = false
+          err_out = extract_error_string(single_obj.error, "agy status=" .. tostring(single_obj.status))
+          result_text = nil
+          structured = nil
+        else
+          ok_out = true
+          if single_obj.structured_output ~= nil then structured = single_obj.structured_output end
+          if type(single_obj.response) == "string" then
+            result_text = single_obj.response
+          elseif type(single_obj.result) == "string" then
+            result_text = single_obj.result
+          elseif type(single_obj.text) == "string" then
+            result_text = single_obj.text
+          else
+            result_text = file_text or ""
+          end
+          if structured == nil then
+            structured = maybe_extract_structured(result_text)
+          end
+        end
+      else
+        ok_out = true
+        result_text = file_text or raw_log
+        structured = maybe_extract_structured(result_text)
       end
     end
-  end
 
-  if not result_text then
-    result_text = raw_log
-  end
-  if structured == nil and result_text then
-    local maybe = util.extract_json(result_text)
-    if type(maybe) == "table" then
-      structured = maybe
-    end
+  else
+    ok_out = true
+    result_text = file_text or raw_log
+    structured = maybe_extract_structured(result_text)
   end
 
   return {
+    ok = ok_out,
+    error = err_out,
     session_id = session_id,
     text = result_text,
     structured = structured,

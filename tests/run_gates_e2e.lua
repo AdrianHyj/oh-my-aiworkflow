@@ -4,80 +4,121 @@
 -- rebase merge-test failure rework, thrashing breaker, scope drift, lockfile detection,
 -- crash recovery (stale lock + vanished block), budget gate, and bin/wf CLI round-trip.
 --
--- Run with: rex do tests/run_gates_e2e.lua
+-- SAFETY GUARD: Refuses to run unless WF_ALLOW_LIVE_REX=1 is explicitly set.
+-- Run with: WF_ALLOW_LIVE_REX=1 rex do "$PWD/tests/run_gates_e2e.lua"
+
+if os.getenv("WF_ALLOW_LIVE_REX") ~= "1" then
+  io.stderr:write("REFUSED: tests/run_gates_e2e.lua touches live Rex sessions; set WF_ALLOW_LIVE_REX=1 to run it (use tests/run_tests.lua for offline tests)\n")
+  error("WF_ALLOW_LIVE_REX=1 is required to run tests/run_gates_e2e.lua", 0)
+end
 
 local script_path = debug.getinfo(1, "S").source
 if script_path:sub(1, 1) == "@" then script_path = script_path:sub(2) end
 local tests_dir = script_path:match("^(.*)/[^/]+$") or "."
 local REPO_ROOT = tests_dir:match("^(.*)/[^/]+$") or tests_dir
 
-package.path = REPO_ROOT .. "/lua/?.lua;" .. package.path
+package.path = REPO_ROOT .. "/lua/?.lua;" .. REPO_ROOT .. "/tests/lib/?.lua;" .. package.path
 
+local H = require("harness")
 local util = require("util")
-local config = require("config")
 local state = require("state")
 local dag = require("dag")
 local git = require("git")
 local daemon = require("daemon")
 local rexc = require("rex_compat")
 
-local passed = 0
-local failed = 0
-local errors = {}
 local temp_sessions = {}
+local session_audit_errs = {}
+local tracked_pids = {}
+local run_tag = util.uuid():sub(1, 8)
 
-local function assert_eq(a, b, msg)
-  if a ~= b then error(string.format("%s: expected %s, got %s", msg or "assert_eq", tostring(b), tostring(a)), 2) end
-end
-local function assert_true(v, msg)
-  if not v then error(msg or "expected truthy", 2) end
+local assert_eq = H.assert_eq
+local assert_true = H.assert_true
+
+local tmp = H.tmpdir("wf-gates")
+local pre_sessions, pre_snap_err = H.snapshot_sessions(rexc)
+if not pre_sessions then
+  H.cleanup_all()
+  error("failed to snapshot pre-existing Rex sessions: " .. tostring(pre_snap_err), 0)
 end
 
-local tmp = "/Users/adrian/.gemini/antigravity-cli/brain/dac8dcdc-f7c1-4d2a-948e-8baf8cfd9653/scratch/wf-gates-" .. tostring(os.time())
-util.mkdir_p(tmp)
+local function register_temp_session(sid, label, snap)
+  local ok_own, own_err = H.track_session(temp_sessions, sid, snap or pre_sessions)
+  assert_true(ok_own, tostring(label or "temp session") .. " ownership check failed: " .. tostring(own_err))
+  return sid
+end
+
+local function expected_new_meta(cfg_obj, args_tbl)
+  local work = util.slugify(args_tbl.work or "")
+  local repo_raw = args_tbl.repo or "__empty__"
+  local project
+  if repo_raw == "__empty__" or util.trim(repo_raw) == "" then
+    project = "_scratch"
+  else
+    project = util.basename(util.normalize_path(util.expand_home(util.trim(repo_raw))))
+  end
+  return {
+    work = work,
+    project = project,
+    run_dir = state.run_dir(cfg_obj, project, work),
+    workspace_label = work .. " · " .. project,
+  }
+end
+
+local function run_guarded_wf(tmp_repo, args_tbl, g_opts)
+  g_opts = g_opts or {}
+  local res = H.run_with_session_guard(temp_sessions, rexc, function()
+    return rex.exec({
+      "rex", "do", util.join_path(tmp_repo, "lua", "main.lua"),
+      "--args", rex.json.encode(args_tbl),
+    }, { timeout = g_opts.timeout or 20 })
+  end, {
+    label = g_opts.label or ("wf " .. tostring(args_tbl.cmd)),
+    expected_workspace_label = g_opts.expected_workspace_label,
+    existing_session_id = g_opts.existing_session_id,
+    run_dir = g_opts.run_dir,
+    protected = pre_sessions,
+    audit_errors = session_audit_errs,
+    expect_new_session = g_opts.expect_new_session,
+    parse_json = g_opts.parse_json,
+  })
+  if g_opts.expect_failure == true then
+    assert_true(res.reconcile_ok, tostring(g_opts.label or args_tbl.cmd) .. " session reconciliation failed: " .. table.concat(res.reconcile_errors or {}, "; "))
+    return res.raw, res
+  end
+  assert_true(res.ok, tostring(g_opts.label or args_tbl.cmd) .. " failed: " .. tostring(res.error))
+  return res.parsed, res
+end
 
 local function make_repo(name, init_files_cmd)
   local dir = util.join_path(tmp, "repos", name)
-  util.mkdir_p(dir)
-  local body = init_files_cmd or "echo base > README.md"
-  local r = rex.exec({ "sh", "-c", "git init -b main && git config user.name wf && git config user.email wf@local && " .. body .. " && git add . && git commit -m init" }, { cwd = dir })
-  assert_true(r and r.ok, "init repo " .. name .. ": " .. tostring(r and r.stderr))
-  return dir
+  return H.git_repo(dir, { init_cmd = init_files_cmd })
 end
 
 local function make_session(label, cwd)
+  local snap, snap_err = H.snapshot_sessions(rexc)
+  assert_true(snap ~= nil, "failed to snapshot sessions before " .. tostring(label) .. ": " .. tostring(snap_err))
   local s = assert(rexc.create_session(label, cwd, "Main"))
-  temp_sessions[#temp_sessions + 1] = s.session_id
+  register_temp_session(s.session_id, label, snap)
   assert(rexc.ensure_attached(s.session_id))
   return s.session_id
 end
 
 local function make_fake_bin(tag, script_body)
-  local dir = util.join_path(tmp, "fakebin-" .. tag)
-  util.mkdir_p(dir)
-  local sh_path = util.join_path(dir, "agent.sh")
-  util.write_file(sh_path, script_body)
-  rex.exec({ "chmod", "+x", sh_path })
-  for _, name in ipairs({ "claude", "codex", "agy" }) do
-    rex.exec({ "ln", "-sf", sh_path, util.join_path(dir, name) })
-  end
-  return dir
+  return H.make_fake_bin(util.join_path(tmp, "fakebin-" .. tag), script_body)
 end
 
 local function make_cfg(tag, fake_dir, overrides)
-  local cfg = assert(config.load_models(REPO_ROOT))
-  cfg.settings.work_root = util.join_path(tmp, "work-" .. tag)
-  cfg.settings.cache_root = util.join_path(tmp, "cache-" .. tag)
-  cfg.settings.check_agy_usage = false
-  cfg.settings.auto_fallback_on_quota = false
-  cfg.settings.auto_prompt_on_complete = false
-  if overrides then
-    for k, v in pairs(overrides) do cfg.settings[k] = v end
-  end
-  for _, p in pairs(cfg.profiles) do
-    p.bin = util.join_path(fake_dir, p.tool)
-  end
+  local cfg = H.make_cfg(tmp, {
+    tag = tag,
+    fake_bin_dir = fake_dir,
+    overrides = overrides,
+  })
   return cfg
+end
+
+local function make_repo_cfg(tag, cfg)
+  return H.make_repo_cfg(util.join_path(tmp, "repo-cfg-" .. tag), cfg)
 end
 
 local function init_run(cfg, origin, work, sid, tasks)
@@ -123,17 +164,7 @@ local function drive_until(ctx, pred, max_iters)
   return false
 end
 
-local function test(name, fn)
-  local ok, err = pcall(fn)
-  if ok then
-    passed = passed + 1
-    print("PASS  " .. name)
-  else
-    failed = failed + 1
-    errors[#errors + 1] = name .. ": " .. tostring(err)
-    print("FAIL  " .. name .. " -> " .. tostring(err))
-  end
-end
+local test = H.test
 
 -- Helper standard fake script (writes file for T1/T2, passes review, emits summary)
 local function std_fake_body()
@@ -501,21 +532,7 @@ test("Live background wf_daemon reacts to real events, records OSC 7501, exits c
     { id = "T1", title = "Live T1", description = "d", complexity = "simple", depends_on = {}, owns = { "t1.txt" }, test_points = { "ok" }, accept_cmd = "test -f t1.txt" },
   })
   -- Write a temporary models.toml pointing to fake binaries so subprocess `rex do lua/main.lua cmd=daemon` uses it!
-  local tmp_repo = util.join_path(tmp, "live-repo-cfg")
-  util.mkdir_p(util.join_path(tmp_repo, "config"))
-  for _, sub in ipairs({ "bin", "lua", "roles", "schemas" }) do
-    rex.exec({ "ln", "-sf", util.join_path(REPO_ROOT, sub), util.join_path(tmp_repo, sub) })
-  end
-  local raw_toml = util.read_file(util.join_path(REPO_ROOT, "config", "models.toml"))
-  raw_toml = raw_toml:gsub('work_root = "~/aiw"', 'work_root = "' .. cfg.settings.work_root .. '"')
-  raw_toml = raw_toml:gsub('cache_root = "~/.aiworkflow"', 'cache_root = "' .. cfg.settings.cache_root .. '"')
-  raw_toml = raw_toml:gsub('check_agy_usage = true', 'check_agy_usage = false')
-  raw_toml = raw_toml:gsub('auto_prompt_on_complete = true', 'auto_prompt_on_complete = false')
-  -- Pin explicit fake binary paths so Rex's login shell PATH never invokes real CLIs!
-  raw_toml = raw_toml:gsub('tool = "(%w+)"', function(t)
-    return string.format('tool = "%s"\nbin = "%s"', t, util.join_path(fdir, t))
-  end)
-  util.write_file(util.join_path(tmp_repo, "config", "models.toml"), raw_toml)
+  local tmp_repo = make_repo_cfg("H", cfg)
 
   local daemon_log = util.join_path(ctx.rdir, "daemon.log")
   local h = assert(rex.exec.start({
@@ -528,6 +545,8 @@ test("Live background wf_daemon reacts to real events, records OSC 7501, exits c
     ctx.rdir,
     daemon_log,
   }))
+  local ok_track_h, track_h_err = H.track_pid(tracked_pids, h.pid, "test H live-daemon", { expect_cmd = ctx.rdir })
+  assert_true(ok_track_h, "test H failed to track live-daemon pid=" .. tostring(h.pid) .. ": " .. tostring(track_h_err))
 
   local reached = false
   local saw_osc7501 = false
@@ -554,24 +573,21 @@ test("Live background wf_daemon reacts to real events, records OSC 7501, exits c
   state.save(ctx.rdir, done_st)
 
   local dr = h:wait(10)
+  if dr ~= nil and dr.timed_out ~= true then
+    H.untrack_pid(tracked_pids, h.pid)
+  end
   assert_true(dr ~= nil and dr.ok, "live daemon exited cleanly with code 0 after stage=done")
   assert_eq(util.file_exists(state.lock_path(ctx.rdir)), false, "daemon.lock released on clean exit")
 end)
 
 -- I. Real bin/wf CLI round-trip (new -> load-plan -> approve-plan -> status -> ready -> override -> cr -> resolve -> push-back)
 test("CLI bin/wf round-trip exercises all core subcommands and commits spec+plan", function()
-  local origin = make_repo("repoCLI")
-  local cli_work = util.join_path(tmp, "cli-work")
-  local cli_cache = util.join_path(tmp, "cli-cache")
-  local tmp_repo = util.join_path(tmp, "cli-repo-cfg")
-  util.mkdir_p(util.join_path(tmp_repo, "config"))
-  for _, sub in ipairs({ "bin", "lua", "roles", "schemas" }) do
-    rex.exec({ "ln", "-sf", util.join_path(REPO_ROOT, sub), util.join_path(tmp_repo, sub) })
-  end
-  local raw_toml = util.read_file(util.join_path(REPO_ROOT, "config", "models.toml"))
-  raw_toml = raw_toml:gsub('work_root = "~/aiw"', 'work_root = "' .. cli_work .. '"')
-  raw_toml = raw_toml:gsub('cache_root = "~/.aiworkflow"', 'cache_root = "' .. cli_cache .. '"')
-  util.write_file(util.join_path(tmp_repo, "config", "models.toml"), raw_toml)
+  local origin = make_repo("repoCLI-" .. run_tag)
+  local origin_project = util.basename(origin)
+  local fdir_i = make_fake_bin("I", std_fake_body())
+  local cfg_i = make_cfg("I", fdir_i)
+  local cli_cache = cfg_i.settings.cache_root
+  local tmp_repo = make_repo_cfg("I", cfg_i)
 
   local wf_bin = util.join_path(tmp_repo, "bin", "wf")
   local function wf(args_tbl)
@@ -580,13 +596,23 @@ test("CLI bin/wf round-trip exercises all core subcommands and commits spec+plan
     return rex.json.decode(util.trim(r.stdout))
   end
 
-  local created = wf({ cmd = "new", repo_root = tmp_repo, repo = origin, work = "cli-demo", goal = "Test CLI", skip_discuss = true })
+  local function wf_new(args_tbl, label)
+    local meta = expected_new_meta(cfg_i, args_tbl)
+    return run_guarded_wf(tmp_repo, args_tbl, {
+      label = label or ("CLI new " .. tostring(args_tbl.work)),
+      expected_workspace_label = meta.workspace_label,
+      run_dir = meta.run_dir,
+      expect_new_session = true,
+      timeout = 20,
+    })
+  end
+
+  local created = wf_new({ cmd = "new", repo_root = tmp_repo, repo = origin, work = "cli-demo", goal = "Test CLI", skip_discuss = true }, "CLI new cli-demo")
   assert_true(created and created.session_id and created.run_dir, "new returned session_id & run_dir")
   assert_eq(created.cloned, false, "clone deferred until approve-plan")
   assert_eq(created.clone_dir, nil, "clone_dir is nil during discuss")
-  assert_eq(created.workspace_label, "cli-demo · repoCLI", "workspace label leads with <work>")
+  assert_eq(created.workspace_label, "cli-demo · " .. origin_project, "workspace label leads with <work>")
   assert_true(util.starts_with(created.spec_path, created.run_dir), "spec stored in run cache dir during discuss")
-  temp_sessions[#temp_sessions + 1] = created.session_id
 
   -- Verify session created via rexc.create_session has initial window!
   local bl = rexc.list_blocks(created.session_id)
@@ -627,14 +653,75 @@ test("CLI bin/wf round-trip exercises all core subcommands and commits spec+plan
   local rd2 = wf({ cmd = "ready", repo_root = tmp_repo, run_dir = created.run_dir })
   assert_eq(table.concat(rd2.ready, ","), "T1", "T1 ready after unfreeze")
 
+  -- F063 / F018: prepare origin invariants (HEAD SHA, staged index, untracked file)
+  local origin_branch_before = util.trim(rex.exec({ "git", "symbolic-ref", "--short", "HEAD" }, { cwd = origin }).stdout)
+  local origin_head_before = util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = origin }).stdout)
+  util.write_file(util.join_path(origin, "origin-staged.txt"), "staged-content-v1\n")
+  local stage_r = rex.exec({ "git", "add", "origin-staged.txt" }, { cwd = origin })
+  assert_true(stage_r and stage_r.ok, "staged test file in origin")
+  local origin_cached_before = rex.exec({ "git", "diff", "--cached" }, { cwd = origin }).stdout
+  local origin_untracked_path = util.join_path(origin, "origin-untracked.txt")
+  util.write_file(origin_untracked_path, "keep-untracked-v1\n")
+
+  -- Early push-back while T1 is still pending MUST be refused, leaving state, clone, and origin untouched!
+  local st_before_early_pb = util.read_file(state.state_path(created.run_dir))
+  local clone_head_before_early_pb = util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = ap.clone_dir }).stdout)
+  local bad_pb_early = rex.exec({
+    "rex", "do", util.join_path(tmp_repo, "lua", "main.lua"),
+    "--args", rex.json.encode({ cmd = "push-back", repo_root = tmp_repo, run_dir = created.run_dir, skip_prompt = true }),
+  }, { timeout = 15 })
+  assert_eq(bad_pb_early.ok, false, "F063/F018: push-back MUST be refused before tasks complete")
+  assert_eq(util.read_file(state.state_path(created.run_dir)), st_before_early_pb, "state.json unchanged after refused push-back")
+  assert_eq(util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = ap.clone_dir }).stdout), clone_head_before_early_pb, "clone HEAD unchanged after refused push-back")
+  local early_branch_chk = rex.exec({ "git", "rev-parse", "--verify", "refs/heads/" .. created.branch }, { cwd = origin })
+  assert_eq(early_branch_chk.ok, false, "no branch created in origin after refused push-back")
+
+  -- Now complete T1, commit task output + 03-summary.md in clone, and mark summary ready
+  util.write_file(util.join_path(ap.clone_dir, "a.txt"), "cli-t1-done\n")
+  local c_t1 = assert(git.commit_files_in_clone(ap.clone_dir, { "a.txt" }, "T1: CLI T1"))
+  local sum_rel = util.join_path("docs", "cli-demo", "03-summary.md")
+  local sum_abs = util.join_path(ap.clone_dir, sum_rel)
+  local sum_cache = util.join_path(created.run_dir, "03-summary.md")
+  util.atomic_write(sum_abs, "# CLI Demo Summary\n\nAll tasks completed. 未配置全量测试。\n")
+  util.atomic_write(sum_cache, "# CLI Demo Summary\n\nAll tasks completed. 未配置全量测试。\n")
+  assert(git.commit_files_in_clone(ap.clone_dir, { sum_rel }, "docs: add workflow acceptance summary"))
+  local st_ready_pb = assert(state.load(created.run_dir))
+  st_ready_pb.tasks.T1.status = "done"
+  st_ready_pb.tasks.T1.round = 1
+  st_ready_pb.tasks.T1.merged_sha = c_t1
+  st_ready_pb.acceptance = {
+    status = "not_configured",
+    ok = true,
+    configured = false,
+    branch_sha = c_t1,
+    at = util.now_iso(),
+  }
+  st_ready_pb.summary_path = sum_cache
+  st_ready_pb.stage = "summary"
+  assert(state.save(created.run_dir, st_ready_pb, { is_control = true }))
+
   local pb = wf({ cmd = "push-back", repo_root = tmp_repo, run_dir = created.run_dir, skip_prompt = true })
-  assert_eq(pb.ok, true, "push-back succeeded")
+  assert_eq(pb.ok, true, "push-back succeeded after task completion and summary")
   local st_final = wf({ cmd = "status", repo_root = tmp_repo, run_dir = created.run_dir })
   assert_eq(st_final.state.stage, "done", "stage=done after push-back")
+  assert_eq(st_final.state.pushed_back, true, "pushed_back=true after push-back")
+
+  -- Idempotent repeat push-back still succeeds
+  local pb_repeat = wf({ cmd = "push-back", repo_root = tmp_repo, run_dir = created.run_dir, skip_prompt = true })
+  assert_eq(pb_repeat.ok, true, "repeat push-back on done run still succeeds")
+  assert_eq(pb_repeat.already_pushed, true, "repeat push-back reports already_pushed")
+
+  -- F063: Verify origin repo current branch, HEAD SHA, staged index, and untracked file content are completely untouched
+  assert_eq(util.trim(rex.exec({ "git", "symbolic-ref", "--short", "HEAD" }, { cwd = origin }).stdout), origin_branch_before, "origin checked-out branch unchanged")
+  assert_eq(util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = origin }).stdout), origin_head_before, "origin HEAD SHA unchanged")
+  assert_eq(rex.exec({ "git", "diff", "--cached" }, { cwd = origin }).stdout, origin_cached_before, "origin staged index unchanged")
+  assert_eq(util.read_file(origin_untracked_path), "keep-untracked-v1\n", "origin untracked file content unchanged")
+  local delivered_chk = rex.exec({ "git", "rev-parse", "--verify", "refs/heads/" .. created.branch }, { cwd = origin })
+  assert_true(delivered_chk and delivered_chk.ok, "delivered demand branch exists in origin")
   assert_true(util.file_exists(wf_bin), "wf binary present")
 
   -- Cleanup guards: refuse active run, allow clone-only cleanup then full cleanup while preserving origin repo & parent cache!
-  local sib_cfg = util.join_path(cli_cache, "repoCLI", "project.toml")
+  local sib_cfg = util.join_path(cli_cache, origin_project, "project.toml")
   util.write_file(sib_cfg, 'base_branch = "main"\n')
   local c_clone = wf({ cmd = "cleanup", repo_root = tmp_repo, run_dir = created.run_dir, mode = "clone" })
   assert_eq(c_clone.ok, true, "cleanup clone mode succeeded")
@@ -648,8 +735,7 @@ test("CLI bin/wf round-trip exercises all core subcommands and commits spec+plan
   assert_eq(util.file_exists(sib_cfg), true, "project.toml preserved")
 
   -- Refuse cleanup on active (discuss) run
-  local disc_active = wf({ cmd = "new", repo_root = tmp_repo, repo = origin, work = "active-no-clean", goal = "Active", skip_discuss = true })
-  temp_sessions[#temp_sessions + 1] = disc_active.session_id
+  local disc_active = wf_new({ cmd = "new", repo_root = tmp_repo, repo = origin, work = "active-no-clean", goal = "Active", skip_discuss = true }, "CLI new active-no-clean")
   local bad_cl = rex.exec({ "rex", "do", util.join_path(tmp_repo, "lua", "main.lua"), "--args", rex.json.encode({ cmd = "cleanup", repo_root = tmp_repo, run_dir = disc_active.run_dir }) }, { timeout = 10 })
   assert_eq(bad_cl.ok, false, "cleanup refuses active non-done run")
 
@@ -662,6 +748,8 @@ test("CLI bin/wf round-trip exercises all core subcommands and commits spec+plan
   wf({ cmd = "load-plan", repo_root = tmp_repo, run_dir = disc_active.run_dir, plan_path = dplan })
   local dap = wf({ cmd = "approve-plan", repo_root = tmp_repo, run_dir = disc_active.run_dir })
   assert_true(dap.clone_dir and util.file_exists(util.join_path(dap.clone_dir, ".git")), "discard test cloned")
+  local ok_dis_own, dis_own_err = H.verify_owned_session(disc_active.session_id, pre_sessions)
+  assert_true(ok_dis_own, "refused discard close_session on non-owned session: " .. tostring(dis_own_err))
   local dis = wf({ cmd = "discard", repo_root = tmp_repo, run_dir = disc_active.run_dir, close_session = true })
   assert_eq(dis.ok, true, "discard succeeded")
   assert_eq(dis.session_closed, true, "dedicated workspace closed")
@@ -678,14 +766,13 @@ test("CLI bin/wf round-trip exercises all core subcommands and commits spec+plan
   assert_eq(util.file_exists(sib_cfg), true, "discard preserved project.toml")
 
   -- Non-git directory: pure requirement discussion mode
-  local nongit = util.join_path(tmp, "notes-only")
+  local nongit = util.join_path(tmp, "notes-only-" .. run_tag)
   util.mkdir_p(nongit)
-  local disc = wf({ cmd = "new", repo_root = tmp_repo, repo = nongit, work = "idea-chat", goal = "Discuss architecture", skip_discuss = true })
+  local disc = wf_new({ cmd = "new", repo_root = tmp_repo, repo = nongit, work = "idea-chat", goal = "Discuss architecture", skip_discuss = true }, "CLI new idea-chat")
   assert_eq(disc.is_git, false, "non-git dir creates discuss-only run")
   assert_eq(disc.origin_repo, nongit, "non-git dir stays in place without cloning")
   assert_true(util.file_exists(disc.spec_path), "spec written in run cache dir")
   assert_true(util.starts_with(disc.spec_path, disc.run_dir), "spec does not pollute non-git folder")
-  temp_sessions[#temp_sessions + 1] = disc.session_id
   local dst = wf({ cmd = "status", repo_root = tmp_repo, run_dir = disc.run_dir })
   assert_true(dst.formatted:find("%[discuss%-only%]") ~= nil, "status labels discuss-only")
   local bad_ap = rex.exec({ "rex", "do", util.join_path(tmp_repo, "lua", "main.lua"), "--args", rex.json.encode({ cmd = "approve-plan", repo_root = tmp_repo, run_dir = disc.run_dir }) }, { timeout = 10 })
@@ -694,16 +781,14 @@ test("CLI bin/wf round-trip exercises all core subcommands and commits spec+plan
   assert_eq(bad_pb.ok, false, "push-back refuses non-git discuss-only run")
 
   -- Empty workspace (no directory) & create_dir for new directory path
-  local emp = wf({ cmd = "new", repo_root = tmp_repo, repo = "__empty__", work = "blank-idea", goal = "Pure brainstorm", skip_discuss = true })
+  local emp = wf_new({ cmd = "new", repo_root = tmp_repo, repo = "__empty__", work = "blank-idea-" .. run_tag, goal = "Pure brainstorm", skip_discuss = true }, "CLI new blank-idea")
   assert_eq(emp.is_git, false, "empty workspace is discuss-only")
   assert_true(util.file_exists(emp.spec_path), "empty workspace spec created")
-  temp_sessions[#temp_sessions + 1] = emp.session_id
 
-  local new_dir = util.join_path(tmp, "created-empty-dir")
-  local crd = wf({ cmd = "new", repo_root = tmp_repo, repo = new_dir, work = "fresh-dir", goal = "Fresh dir discuss", create_dir = true, skip_discuss = true })
+  local new_dir = util.join_path(tmp, "created-empty-dir-" .. run_tag)
+  local crd = wf_new({ cmd = "new", repo_root = tmp_repo, repo = new_dir, work = "fresh-dir", goal = "Fresh dir discuss", create_dir = true, skip_discuss = true }, "CLI new fresh-dir")
   assert_eq(crd.is_git, false, "created empty dir is discuss-only")
   assert_eq(crd.origin_repo, new_dir, "created empty dir used directly")
-  temp_sessions[#temp_sessions + 1] = crd.session_id
 end)
 
 -- J. Mid-flight Conductor handover: captures old Discuss memory/docs, closes old Discuss window,
@@ -764,8 +849,8 @@ esac
 ]])
 
   local cfg = make_cfg("J", fdir)
-  local origin = make_repo("repoJ")
-  local sid = make_session("handover-test · repoJ", origin)
+  local origin = make_repo("repoJ-" .. run_tag)
+  local sid = make_session("handover-test · " .. util.basename(origin), origin)
 
   -- Spawn an initial old-conductor Discuss pane containing prior conversation memory!
   local old_disc = assert(rexc.spawn_pane{
@@ -791,40 +876,28 @@ esac
   state.save(ctx.rdir, ctx.st)
 
   -- Prepare isolated repo config pointing to fake binaries for CLI `override`
-  local tmp_repo = util.join_path(tmp, "handover-repo-cfg")
-  util.mkdir_p(util.join_path(tmp_repo, "config"))
-  for _, sub in ipairs({ "bin", "lua", "roles", "schemas" }) do
-    rex.exec({ "ln", "-sf", util.join_path(REPO_ROOT, sub), util.join_path(tmp_repo, sub) })
-  end
-  local raw_toml = util.read_file(util.join_path(REPO_ROOT, "config", "models.toml"))
-  raw_toml = raw_toml:gsub('work_root = "~/aiw"', 'work_root = "' .. cfg.settings.work_root .. '"')
-  raw_toml = raw_toml:gsub('cache_root = "~/.aiworkflow"', 'cache_root = "' .. cfg.settings.cache_root .. '"')
-  raw_toml = raw_toml:gsub('check_agy_usage = true', 'check_agy_usage = false')
-  raw_toml = raw_toml:gsub('auto_prompt_on_complete = true', 'auto_prompt_on_complete = false')
-  raw_toml = raw_toml:gsub('tool = "(%w+)"', function(t)
-    return string.format('tool = "%s"\nbin = "%s"', t, util.join_path(fdir, t))
-  end)
-  util.write_file(util.join_path(tmp_repo, "config", "models.toml"), raw_toml)
+  local tmp_repo = make_repo_cfg("J", cfg)
 
   -- 1. Dispatch T1 (now actively running in background for ~2s!)
   daemon.reconcile_once(ctx)
   assert_eq(ctx.st.tasks.T1.status, "working", "T1 is actively running in-flight")
 
   -- 2. Mid-flight: switch Conductor to agy_carbon!
-  local r_ov = rex.exec({
-    "rex", "do", util.join_path(tmp_repo, "lua", "main.lua"),
-    "--args", rex.json.encode({
-      cmd = "override",
-      repo_root = tmp_repo,
-      run_dir = ctx.rdir,
-      role = "conductor",
-      profile = "agy_carbon",
-      focus_clients = false,
-      ensure_daemon = false,
-    }),
-  }, { timeout = 20 })
-  assert_true(r_ov and r_ov.ok, "conductor override succeeded: " .. tostring(r_ov and (r_ov.stderr .. r_ov.stdout)))
-  local ov_res = assert(rex.json.decode(util.trim(r_ov.stdout)))
+  local ov_res = run_guarded_wf(tmp_repo, {
+    cmd = "override",
+    repo_root = tmp_repo,
+    run_dir = ctx.rdir,
+    role = "conductor",
+    profile = "agy_carbon",
+    focus_clients = false,
+    ensure_daemon = false,
+  }, {
+    label = "test J conductor override",
+    run_dir = ctx.rdir,
+    expected_workspace_label = ctx.st.work .. " · " .. ctx.st.project,
+    existing_session_id = sid,
+    timeout = 20,
+  })
 
   -- Assert unified cascade across ALL 4 conductor duties!
   assert_eq(ov_res.is_conductor_handover, true, "recognized as full conductor handover")
@@ -889,8 +962,8 @@ echo "crash on boot before writing ACK" >&2
 exit 1
 ]])
   local cfg = make_cfg("K", fdir)
-  local origin = make_repo("repoK")
-  local sid = make_session("rollback-test · repoK", origin)
+  local origin = make_repo("repoK-" .. run_tag)
+  local sid = make_session("rollback-test · " .. util.basename(origin), origin)
 
   local old_disc = assert(rexc.spawn_pane{
     session_id = sid,
@@ -913,33 +986,23 @@ exit 1
   ctx.st.overrides.triage = "claude_opus"
   state.save(ctx.rdir, ctx.st, { is_control = true })
 
-  local tmp_repo = util.join_path(tmp, "rollback-repo-cfg")
-  util.mkdir_p(util.join_path(tmp_repo, "config"))
-  for _, sub in ipairs({ "bin", "lua", "roles", "schemas" }) do
-    rex.exec({ "ln", "-sf", util.join_path(REPO_ROOT, sub), util.join_path(tmp_repo, sub) })
-  end
-  local raw_toml = util.read_file(util.join_path(REPO_ROOT, "config", "models.toml"))
-  raw_toml = raw_toml:gsub('work_root = "~/aiw"', 'work_root = "' .. cfg.settings.work_root .. '"')
-  raw_toml = raw_toml:gsub('cache_root = "~/.aiworkflow"', 'cache_root = "' .. cfg.settings.cache_root .. '"')
-  raw_toml = raw_toml:gsub('auto_prompt_on_complete = true', 'auto_prompt_on_complete = false')
-  raw_toml = raw_toml:gsub('tool = "(%w+)"', function(t)
-    return string.format('tool = "%s"\nbin = "%s"', t, util.join_path(fdir, t))
-  end)
-  util.write_file(util.join_path(tmp_repo, "config", "models.toml"), raw_toml)
+  local tmp_repo = make_repo_cfg("K", cfg)
 
-  local r_ov = rex.exec({
-    "rex", "do", util.join_path(tmp_repo, "lua", "main.lua"),
-    "--args", rex.json.encode({
-      cmd = "override",
-      repo_root = tmp_repo,
-      run_dir = ctx.rdir,
-      role = "conductor",
-      profile = "agy_carbon",
-      focus_clients = false,
-      ensure_daemon = false,
-    }),
-  }, { timeout = 20 })
-  assert_true(r_ov and r_ov.ok, "override call returned ok")
+  run_guarded_wf(tmp_repo, {
+    cmd = "override",
+    repo_root = tmp_repo,
+    run_dir = ctx.rdir,
+    role = "conductor",
+    profile = "agy_carbon",
+    focus_clients = false,
+    ensure_daemon = false,
+  }, {
+    label = "test K conductor override",
+    run_dir = ctx.rdir,
+    expected_workspace_label = ctx.st.work .. " · " .. ctx.st.project,
+    existing_session_id = sid,
+    timeout = 20,
+  })
 
   -- Watcher detects crashed new conductor (no ACK) -> rolls back overrides & keeps old Discuss alive!
   local rolled_back = false
@@ -1004,8 +1067,8 @@ esac
 ]====], quota_flag, quota_flag))
 
   local cfg = make_cfg("L", fdir)
-  local origin = make_repo("repoL")
-  local sid = make_session("conductor-quota · repoL", origin)
+  local origin = make_repo("repoL-" .. run_tag)
+  local sid = make_session("conductor-quota · " .. util.basename(origin), origin)
   local ctx = init_run(cfg, origin, "conductor-quota", sid, {
     { id = "T1", title = "Fast worker", description = "d", complexity = "simple", depends_on = {}, owns = { "t1.txt" }, test_points = { "ok" }, accept_cmd = "test -f t1.txt" },
     { id = "T2", title = "Slow healthy worker", description = "d", complexity = "complex", depends_on = {}, owns = { "t2.txt" }, test_points = { "ok" }, accept_cmd = "test -f t2.txt" },
@@ -1025,30 +1088,26 @@ esac
   assert_true(#(ctx.st.pending_conductor_reports or {}) == 2, "both T1 and T2 reports queued for conductor")
 
   -- Prepare CLI config to test hard lock on conductor switch + resume_conductor
-  local tmp_repo = util.join_path(tmp, "cquota-repo-cfg")
-  util.mkdir_p(util.join_path(tmp_repo, "config"))
-  for _, sub in ipairs({ "bin", "lua", "roles", "schemas" }) do
-    rex.exec({ "ln", "-sf", util.join_path(REPO_ROOT, sub), util.join_path(tmp_repo, sub) })
-  end
-  local raw_toml = util.read_file(util.join_path(REPO_ROOT, "config", "models.toml"))
-  raw_toml = raw_toml:gsub('work_root = "~/aiw"', 'work_root = "' .. cfg.settings.work_root .. '"')
-  raw_toml = raw_toml:gsub('cache_root = "~/.aiworkflow"', 'cache_root = "' .. cfg.settings.cache_root .. '"')
-  raw_toml = raw_toml:gsub('auto_prompt_on_complete = true', 'auto_prompt_on_complete = false')
-  util.write_file(util.join_path(tmp_repo, "config", "models.toml"), raw_toml)
+  local tmp_repo = make_repo_cfg("L", cfg)
 
   -- Attempt to switch conductor while paused -> MUST BE REFUSED!
-  local bad_sw = rex.exec({
-    "rex", "do", util.join_path(tmp_repo, "lua", "main.lua"),
-    "--args", rex.json.encode({
-      cmd = "override",
-      repo_root = tmp_repo,
-      run_dir = ctx.rdir,
-      role = "conductor",
-      profile = "agy_carbon",
-    }),
-  }, { timeout = 10 })
-  assert_eq(bad_sw.ok, false, "conductor switching MUST be locked during conductor_paused!")
-  assert_true((bad_sw.stderr .. bad_sw.stdout):find("switching is locked", 1, true) ~= nil, "lock error message clear")
+  local bad_sw = run_guarded_wf(tmp_repo, {
+    cmd = "override",
+    repo_root = tmp_repo,
+    run_dir = ctx.rdir,
+    role = "conductor",
+    profile = "agy_carbon",
+  }, {
+    label = "test L locked conductor override",
+    run_dir = ctx.rdir,
+    expected_workspace_label = ctx.st.work .. " · " .. ctx.st.project,
+    existing_session_id = sid,
+    timeout = 10,
+    expect_failure = true,
+    parse_json = false,
+  })
+  assert_eq(bad_sw and bad_sw.ok, false, "conductor switching MUST be locked during conductor_paused!")
+  assert_true(((bad_sw and bad_sw.stderr or "") .. (bad_sw and bad_sw.stdout or "")):find("switching is locked", 1, true) ~= nil, "lock error message clear")
 
   -- Simulate conductor quota recovery -> resume_conductor generates recovery-report.md and finishes T1, T2, T3, summary!
   os.remove(quota_flag)
@@ -1131,26 +1190,17 @@ case "$all" in
 esac
 ]], glitch_flag, glitch_flag))
 
-  local origin = make_repo("repoAuto")
+  local origin = make_repo("repoAuto-" .. run_tag)
+  local origin_head_m = util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = origin }).stdout)
   -- Also put an untracked scratch file in origin to verify unattended `wf start` warns instead of blocking!
   util.write_file(util.join_path(origin, "local-notes.tmp"), "scratch\n")
 
-  local auto_work = util.join_path(tmp, "auto-work")
-  local auto_cache = util.join_path(tmp, "auto-cache")
-  local tmp_repo = util.join_path(tmp, "auto-repo-cfg")
-  util.mkdir_p(util.join_path(tmp_repo, "config"))
-  for _, sub in ipairs({ "bin", "lua", "roles", "schemas" }) do
-    rex.exec({ "ln", "-sf", util.join_path(REPO_ROOT, sub), util.join_path(tmp_repo, sub) })
-  end
-  local raw_toml = util.read_file(util.join_path(REPO_ROOT, "config", "models.toml"))
-  raw_toml = raw_toml:gsub('work_root = "~/aiw"', 'work_root = "' .. auto_work .. '"')
-  raw_toml = raw_toml:gsub('cache_root = "~/.aiworkflow"', 'cache_root = "' .. auto_cache .. '"')
-  raw_toml = raw_toml:gsub('check_agy_usage = true', 'check_agy_usage = false')
-  raw_toml = raw_toml:gsub('auto_prompt_on_complete = true', 'auto_prompt_on_complete = false\nforce_auto_push_back = true')
-  raw_toml = raw_toml:gsub('tool = "(%w+)"', function(t)
-    return string.format('tool = "%s"\nbin = "%s"', t, util.join_path(fdir, t))
-  end)
-  util.write_file(util.join_path(tmp_repo, "config", "models.toml"), raw_toml)
+  local cfg_m = make_cfg("M", fdir, {
+    auto_fallback_on_quota = true,
+    auto_push_back_on_complete = true,
+    force_auto_push_back = true,
+  })
+  local tmp_repo = make_repo_cfg("M", cfg_m)
 
   local function wf(args_tbl)
     local r = rex.exec({ "rex", "do", util.join_path(tmp_repo, "lua", "main.lua"), "--args", rex.json.encode(args_tbl) }, { timeout = 25 })
@@ -1158,8 +1208,15 @@ esac
     return rex.json.decode(util.trim(r.stdout))
   end
 
-  local created = wf({ cmd = "new", repo_root = tmp_repo, repo = origin, work = "全自动测试", goal = "Unattended flow", skip_discuss = true })
-  temp_sessions[#temp_sessions + 1] = created.session_id
+  local new_args_m = { cmd = "new", repo_root = tmp_repo, repo = origin, work = "全自动测试", goal = "Unattended flow", skip_discuss = true }
+  local meta_m = expected_new_meta(cfg_m, new_args_m)
+  local created = run_guarded_wf(tmp_repo, new_args_m, {
+    label = "test M 全自动测试",
+    expected_workspace_label = meta_m.workspace_label,
+    run_dir = meta_m.run_dir,
+    expect_new_session = true,
+    timeout = 25,
+  })
 
   -- Independent zero-memory pre-dispatch review (`wf review-plan`) followed by user-approved `wf start`!
   local pr_res = wf({ cmd = "review-plan", repo_root = tmp_repo, run_dir = created.run_dir, open_board = false })
@@ -1169,17 +1226,27 @@ esac
   assert_true(util.file_exists(pr_res.review_md_path), "02-plan-review.md generated")
 
   local started = wf({ cmd = "start", repo_root = tmp_repo, run_dir = created.run_dir, open_board = false })
+  local started_daemon_pid = nil
+  if started and started.daemon and started.daemon.started == true and started.daemon.pid then
+    started_daemon_pid = started.daemon.pid
+    local ok_track_m, track_m_err = H.track_pid(tracked_pids, started_daemon_pid, "test M unattended daemon", { expect_cmd = created.run_dir })
+    assert_true(ok_track_m, "test M failed to track unattended daemon pid=" .. tostring(started_daemon_pid) .. ": " .. tostring(track_m_err))
+  end
   assert_eq(started.ok, true, "wf start succeeded")
   assert_eq(#(started.task_order or {}), 3, "wf start auto-generated & loaded 3 tasks via headless plan role")
 
   local finished_done = false
   for _ = 1, 80 do
     local st_now = state.load(created.run_dir)
-    if st_now and st_now.stage == "done" and not util.file_exists(state.lock_path(created.run_dir)) then
+    local daemon_exited = (not started_daemon_pid) or (H.probe_pid_alive(started_daemon_pid) == "exited")
+    if st_now and st_now.stage == "done" and not util.file_exists(state.lock_path(created.run_dir)) and daemon_exited then
       finished_done = true
       break
     end
     rex.sleep(0.4)
+  end
+  if started_daemon_pid and H.probe_pid_alive(started_daemon_pid) == "exited" then
+    H.untrack_pid(tracked_pids, started_daemon_pid)
   end
   local final_st = assert(state.load(created.run_dir))
   assert_true(finished_done, "unattended run reached stage=done and daemon exited cleanly! stage=" .. tostring(final_st.stage) .. " waiting=" .. tostring(final_st.waiting_reason))
@@ -1192,6 +1259,8 @@ esac
   assert_true(bchk and bchk.ok, "aiw/全自动测试 branch delivered to origin repo")
   assert_true(bchk.stdout:find("t1%.txt") ~= nil and bchk.stdout:find("t2%.txt") ~= nil and bchk.stdout:find("t3%.txt") ~= nil, "all 3 task files merged")
   assert_true(bchk.stdout:find("03%-summary%.md") ~= nil, "03-summary.md committed on demand branch")
+  assert_eq(util.trim(rex.exec({ "git", "rev-parse", "HEAD" }, { cwd = origin }).stdout), origin_head_m, "origin HEAD SHA untouched by unattended push-back")
+  assert_eq(util.read_file(util.join_path(origin, "local-notes.tmp")), "scratch\n", "origin untracked file untouched by unattended push-back")
 end)
 
 -- N. Zero-Silent-Stop Guarantee:
@@ -1291,8 +1360,8 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
   local board = require("board")
   local fdir = make_fake_bin("O", std_fake_body())
   local cfg = make_cfg("O", fdir)
-  local origin = make_repo("O")
-  local sid = make_session("wf-gate-O", origin)
+  local origin = make_repo("O-" .. run_tag)
+  local sid = make_session("wf-gate-O-" .. run_tag, origin)
 
   local w1 = assert(rexc.spawn_pane{
     session_id = sid,
@@ -1329,9 +1398,16 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
   ctx_other.st.discuss_block_id = w_other.block_id
   ctx_other.st.discuss_window_id = w_other.window_id
   ctx_other.st.stage = "working"
+  -- Park `other` as frozen + waiting_human so its board stays alive as an active run
+  -- without triggering board.watch's tick-3 daemon auto-resurrection watchdog.
+  ctx_other.st.freeze_dispatch = true
+  state.set_waiting(ctx_other.st, "manual", "parked for board preservation test", { "unfreeze" })
   assert(state.save(ctx_other.rdir, ctx_other.st))
 
-  local b1 = assert(board.ensure_open(cfg, REPO_ROOT, ctx1.rdir, ctx1.st, { restart = true }))
+  local tmp_repo_o, loaded_cfg_o = make_repo_cfg("O", cfg)
+  assert_eq(loaded_cfg_o._repo_root, tmp_repo_o, "test O loaded_cfg_o._repo_root points to isolated tmp_repo_o")
+  assert_eq(loaded_cfg_o.settings.board_auto_start_daemon, false, "test O board config disables daemon auto-start watchdog")
+  local b1 = assert(board.ensure_open(loaded_cfg_o, tmp_repo_o, ctx1.rdir, ctx1.st, { restart = true }))
   local stale_summary = assert(rexc.spawn_pane{
     session_id = sid,
     kind = "detached",
@@ -1340,7 +1416,7 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
     cwd = origin,
     keep_open = true,
   })
-  local b_other = assert(board.ensure_open(cfg, REPO_ROOT, ctx_other.rdir, ctx_other.st, { restart = true }))
+  local b_other = assert(board.ensure_open(loaded_cfg_o, tmp_repo_o, ctx_other.rdir, ctx_other.st, { restart = true }))
   assert_true(rexc.block_exists(b1.block_id, sid), "task1 board opened")
   assert_true(rexc.block_exists(stale_summary.block_id, sid), "task1 detached summary exists before task2 starts")
   assert_true(rexc.block_exists(b_other.block_id, sid), "other active board opened in separate window")
@@ -1350,20 +1426,6 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
   ctx1.st.overrides.triage = "agy_carbon"
   assert(state.save(ctx1.rdir, ctx1.st))
 
-  local tmp_repo_o = util.join_path(tmp, "repo-cfg-O")
-  util.mkdir_p(util.join_path(tmp_repo_o, "config"))
-  for _, sub in ipairs({ "bin", "lua", "roles", "schemas" }) do
-    rex.exec({ "ln", "-sf", util.join_path(REPO_ROOT, sub), util.join_path(tmp_repo_o, sub) })
-  end
-  local raw_toml_o = util.read_file(util.join_path(REPO_ROOT, "config", "models.toml"))
-  raw_toml_o = raw_toml_o:gsub('work_root = "~/aiw"', 'work_root = "' .. cfg.settings.work_root .. '"')
-  raw_toml_o = raw_toml_o:gsub('cache_root = "~/.aiworkflow"', 'cache_root = "' .. cfg.settings.cache_root .. '"')
-  raw_toml_o = raw_toml_o:gsub('check_agy_usage = true', 'check_agy_usage = false')
-  raw_toml_o = raw_toml_o:gsub('auto_prompt_on_complete = true', 'auto_prompt_on_complete = false')
-  raw_toml_o = raw_toml_o:gsub('tool = "(%w+)"', function(t)
-    return string.format('tool = "%s"\nbin = "%s"', t, util.join_path(fdir, t))
-  end)
-  util.write_file(util.join_path(tmp_repo_o, "config", "models.toml"), raw_toml_o)
   local function wf_o(args_tbl)
     args_tbl.repo_root = tmp_repo_o
     local r = rex.exec({
@@ -1374,19 +1436,29 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
     return rex.json.decode(util.trim(r.stdout))
   end
 
-  local new_res = assert(wf_o({
+  local new_args_o = {
     cmd = "new",
+    repo_root = tmp_repo_o,
     repo = origin,
     work = "task2",
     reuse_discuss = true,
     session_id = sid,
     discuss_block_id = w1.block_id,
+  }
+  local meta_o = expected_new_meta(loaded_cfg_o, new_args_o)
+  local new_res = assert(run_guarded_wf(tmp_repo_o, new_args_o, {
+    label = "test O reuse_discuss new",
+    expected_workspace_label = meta_o.workspace_label,
+    existing_session_id = sid,
+    run_dir = meta_o.run_dir,
+    expect_new_session = false,
+    timeout = 20,
   }))
   assert_eq(new_res.discuss_block_id, w1.block_id, "reuse_discuss bound to existing Discuss block")
   local st2 = assert(state.load(new_res.run_dir))
   assert_eq(st2.overrides.discuss, "agy_carbon", "reuse_discuss inherited active conductor override")
 
-  local b2 = assert(board.ensure_open(cfg, tmp_repo_o, new_res.run_dir, st2, { restart = true }))
+  local b2 = assert(board.ensure_open(loaded_cfg_o, tmp_repo_o, new_res.run_dir, st2, { restart = true }))
   assert_true(b2.block_id and b2.block_id ~= b1.block_id, "task2 spawned a fresh board block")
   assert_true(type(b2.ratio) == "number" and b2.ratio >= 0.78, "0-task discuss board opens with compact split ratio (>=0.78), got " .. tostring(b2.ratio))
   assert_eq(rexc.block_exists(b1.block_id, sid), false, "previous task1 board pane auto-closed")
@@ -1416,7 +1488,9 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
     keep_open = true,
   })
   assert_true(rexc.block_exists(stale_worker.block_id, sid), "simulated leftover subtask window exists")
-  local cfg_close = util.deepcopy(cfg)
+  local cfg_close = util.deepcopy(loaded_cfg_o)
+  assert_eq(cfg_close._repo_root, tmp_repo_o, "test O cfg_close._repo_root points to isolated tmp_repo_o")
+  cfg_close.settings.auto_close_finished_workers = true
   cfg_close.settings.force_close_workers = true
   local plan2_path = util.join_path(new_res.run_dir, "02-plan.json")
   assert(util.write_json(plan2_path, {
@@ -1438,6 +1512,10 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
   assert(wf_o({ cmd = "approve-plan", run_dir = new_res.run_dir, open_board = false }))
   local st2_exec = assert(state.load(new_res.run_dir))
   daemon.reconcile_once({ cfg = cfg_close, st = st2_exec, rdir = new_res.run_dir })
+  -- Park task2 after worker-sweep check so b2 will not auto-resurrect a background daemon during teardown
+  st2_exec.freeze_dispatch = true
+  state.set_waiting(st2_exec, "manual", "parked after stale worker sweep verification", { "unfreeze" })
+  assert(state.save(new_res.run_dir, st2_exec))
   assert_eq(rexc.block_exists(stale_worker.block_id, sid), false, "leftover subtask window auto-closed when new task started")
   assert_true(rexc.block_exists(w1.block_id, sid), "Discuss block preserved")
   assert_true(rexc.block_exists(b2.block_id, sid), "task2 board block preserved")
@@ -1460,12 +1538,21 @@ test("board.ensure_open closes previous task board panes and spawns a fresh boar
   local full_list = assert(wf_o({ cmd = "list", include_done = true }))
   assert_true(#(full_list.runs or {}) > #(active_list.runs or {}), "include_done=true includes completed task1")
 
-  -- Verify workspace recovery when a run's Rex session is closed (`session.destroy` -> `wf board open=true` / `wf reopen`)
-  rex.call("session.destroy", { session_id = sid })
-  local reopened = assert(wf_o({ cmd = "reopen", run_dir = new_res.run_dir }))
+  -- Verify workspace recovery when a run's Rex session is closed (rexc.destroy_session -> `wf board open=true` / `wf reopen`)
+  assert_true(H.verify_owned_session(sid, { protected = pre_sessions }), "verify test O session ownership before closing")
+  assert_true(rexc.destroy_session(sid), "destroy owned test O session before reopen")
+  local reopened = run_guarded_wf(tmp_repo_o, {
+    cmd = "reopen",
+    repo_root = tmp_repo_o,
+    run_dir = new_res.run_dir,
+  }, {
+    label = "test O reopen",
+    expect_new_session = true,
+    expected_workspace_label = tostring(st2.work or "task2") .. " · " .. tostring(st2.project),
+    run_dir = new_res.run_dir,
+  })
   assert_true(reopened.reopened_session == true, "closed workspace automatically recreated on reopen")
   assert_true(reopened.session_id and reopened.session_id ~= sid, "new live session_id assigned")
-  temp_sessions[#temp_sessions + 1] = reopened.session_id
   assert_true(reopened.board_block_id and rexc.block_exists(reopened.board_block_id, reopened.session_id), "board reopened in recovered workspace")
 end)
 
@@ -1487,7 +1574,7 @@ case "$*" in
     ;;
   *"pre-dispatch review before workers are dispatched"*)
     json='{"verdict":"approve","summary":"T1 spans multi-module state locking; upgrade complexity to complex","task_assessments":[{"task_id":"T1","current_complexity":"simple","recommended_complexity":"complex","complexity_ok":false,"owns_ok":true,"accept_cmd_ok":true,"note":"Multi-module state machine change belongs on agy_neon"}],"findings":[{"id":"PR-1","severity":"major","category":"complexity","task_id":"T1","issue":"T1 rated simple but modifies concurrent state locking","suggestion":"Change T1 complexity from simple to complex"}]}'
-    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput","input":%%s}]}}\n{"duration_api_ms":42}\n' "$json"
+    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput","input":%%s}]}}\n{"type":"result","subtype":"success","is_error":false,"duration_api_ms":42,"result":""}\n' "$json"
     exit 0
     ;;
   *)
@@ -1497,26 +1584,25 @@ case "$*" in
 esac
 ]], args_log))
 
-  local origin = make_repo("repoPlanRev")
-  local p_work = util.join_path(tmp, "work-P")
-  local p_cache = util.join_path(tmp, "cache-P")
-  local tmp_repo_p = util.join_path(tmp, "repo-cfg-P")
-  util.mkdir_p(util.join_path(tmp_repo_p, "config"))
-  for _, sub in ipairs({ "bin", "lua", "roles", "schemas" }) do
-    rex.exec({ "ln", "-sf", util.join_path(REPO_ROOT, sub), util.join_path(tmp_repo_p, sub) })
-  end
-  local raw_toml_p = util.read_file(util.join_path(REPO_ROOT, "config", "models.toml"))
-  raw_toml_p = raw_toml_p:gsub('work_root = "~/aiw"', 'work_root = "' .. p_work .. '"')
-  raw_toml_p = raw_toml_p:gsub('cache_root = "~/.aiworkflow"', 'cache_root = "' .. p_cache .. '"')
-  raw_toml_p = raw_toml_p:gsub('check_agy_usage = true', 'check_agy_usage = false')
-  raw_toml_p = raw_toml_p:gsub('auto_prompt_on_complete = true', 'auto_prompt_on_complete = false')
-  raw_toml_p = raw_toml_p:gsub('tool = "(%w+)"', function(t)
-    return string.format('tool = "%s"\nbin = "%s"', t, util.join_path(fdir, t))
-  end)
-  util.write_file(util.join_path(tmp_repo_p, "config", "models.toml"), raw_toml_p)
+  local origin = make_repo("repoPlanRev-" .. run_tag)
+  local cfg_p = make_cfg("P", fdir, {
+    require_plan_review = true,
+    session_mode = "new",
+  })
+  local tmp_repo_p = make_repo_cfg("P", cfg_p)
 
   local function wf_p(args_tbl, allow_fail)
     args_tbl.repo_root = tmp_repo_p
+    if args_tbl.cmd == "new" then
+      local meta = expected_new_meta(cfg_p, args_tbl)
+      return run_guarded_wf(tmp_repo_p, args_tbl, {
+        label = "test P wf new",
+        expect_new_session = true,
+        expected_workspace_label = meta.workspace_label,
+        run_dir = meta.run_dir,
+        timeout = 25,
+      })
+    end
     local r = rex.exec({ "rex", "do", util.join_path(tmp_repo_p, "lua", "main.lua"), "--args", rex.json.encode(args_tbl) }, { timeout = 25 })
     if allow_fail then return r end
     assert_true(r and r.ok, "wf_p " .. tostring(args_tbl.cmd) .. " failed: " .. tostring(r and (r.stderr .. "\n" .. r.stdout)))
@@ -1525,7 +1611,6 @@ esac
 
   -- Set Conductor (`discuss_profile`) to `claude_opus` (same model as backup `plan_review`!) to prove zero-memory isolation!
   local created = wf_p({ cmd = "new", repo = origin, work = "评审门禁测试", discuss_profile = "claude_opus", skip_discuss = true })
-  temp_sessions[#temp_sessions + 1] = created.session_id
 
   local plan_p = util.join_path(created.run_dir, "02-plan.json")
   local plan_obj = {
@@ -1597,14 +1682,41 @@ esac
   assert_true(ls_clone.stdout:find("02%-plan%-review%.md") ~= nil, "02-plan-review.md archived in demand branch")
 end)
 
--- Cleanup all temp sessions and scratch dir
-for _, sid in ipairs(temp_sessions) do
-  pcall(function() rex.call("session.destroy", { session_id = sid }) end)
+-- Cleanup all temp sessions (with ownership guard + attach + verification), stop tracked background PIDs,
+-- verify no lingering daemon.lock files remain, and ONLY remove temp dirs once sessions, PIDs, and locks are all verified clean.
+local clean_sess_ok, sess_errs = H.cleanup_sessions(temp_sessions, rexc, { protected = pre_sessions })
+local all_sess_errs = {}
+for _, e in ipairs(session_audit_errs) do all_sess_errs[#all_sess_errs + 1] = e end
+for _, e in ipairs(sess_errs) do all_sess_errs[#all_sess_errs + 1] = e end
+local all_sess_ok = clean_sess_ok and (#session_audit_errs == 0)
+if not all_sess_ok then
+  H.record_failure("cleanup: sessions", table.concat(all_sess_errs, "; "))
 end
-rex.exec({ "rm", "-rf", tmp })
+local clean_pids_ok, pid_errs = H.stop_tracked_pids(tracked_pids)
+if not clean_pids_ok then
+  H.record_failure("cleanup: tracked background pids", table.concat(pid_errs, "; "))
+end
+local locks_ok, lock_list, alive_lock_pids, lock_info = H.check_no_lingering_locks(tmp)
+if not locks_ok then
+  H.record_failure("cleanup: daemon locks", "lingering/unverified locks: " .. table.concat(lock_list, "; "))
+end
+local clean_tmp_ok, tmp_errs = H.cleanup_tmpdirs_if_safe({
+  root_dir = tmp,
+  sessions_ok = all_sess_ok,
+  session_errs = all_sess_errs,
+  pids_ok = clean_pids_ok,
+  pid_errs = pid_errs,
+  lock_info = lock_info,
+  lock_list = lock_list,
+  alive_lock_pids = alive_lock_pids,
+})
+if not clean_tmp_ok then
+  H.record_failure("cleanup: tmpdirs", table.concat(tmp_errs, "; "))
+end
 
-print(string.format("\nGATES E2E SUMMARY: %d passed, %d failed", passed, failed))
-if failed > 0 then
-  error("Gate E2E failures:\n- " .. table.concat(errors, "\n- "), 0)
+local summary = H.summary()
+print(string.format("\nGATES E2E SUMMARY: %d passed, %d failed", summary.passed, summary.failed))
+if summary.failed > 0 then
+  error("Gate E2E failures:\n- " .. table.concat(summary.errors, "\n- "), 0)
 end
-return { passed = passed, failed = failed }
+return { passed = summary.passed, failed = summary.failed }
