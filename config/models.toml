@@ -8,20 +8,23 @@ cache_root = "~/.aiworkflow"
 # Roots scanned (depth 1-2) for local git repositories in `wf` picker
 scan_roots = ["~/Documents"]
 max_parallel_tasks = 3
+# Total coding rounds per task (3 = 1 initial implementation + up to 2 rework rounds)
 max_rounds = 3
 # Stop thrashing before burning all rounds when identical error signatures repeat
 thrash_repeat_limit = 2
 default_timeout_seconds = 3600
-# Stop entire run if total agent invocations exceed this budget (0 = unlimited)
+# Stop dispatching if total agent invocations exceed this budget (0 = unlimited; extendable via extend_budget)
 max_total_invocations = 40
-# Stop entire run if wall-clock runtime exceeds this budget in seconds (0 = unlimited)
+# Stop dispatching if active execution time (model calls & tests, state.busy_seconds) exceeds this budget in seconds
+# (0 = unlimited; discussion, waiting for human, and daemon-stopped time are excluded; extendable via extend_budget)
 max_run_seconds = 14400
 # Show live streaming tabs ONLY for active development/coding models ("code");
 # review / triage / summary / research / plan run hidden in detached blocks.
 visible_worker_phases = ["code"]
 # Max concurrent visible development tabs before extra workers run detached
 max_visible_workers = 4
-# Automatically close finished worker tabs/blocks once their round completes (logs stay on disk)
+# Automatically close finished worker tabs/blocks once their round completes (logs stay on disk).
+# Controlled solely by this switch (independent of auto_prompt_on_complete).
 auto_close_finished_workers = true
 # Auto-check `agy usage` before dispatching AGY if available
 check_agy_usage = true
@@ -38,9 +41,11 @@ auto_fallback_conductor_quota = false
 # Require an independent zero-memory `plan_review` pass + final human approval before `wf start` dispatches tasks
 require_plan_review = true
 # Automatically push completed local branch `aiw/<work>` back to local origin repo when summary finishes
-# (never touches origin's checked-out branch or remote; keeps clone/cache until user chooses cleanup)
+# and all delivery gates pass (never touches origin's checked-out branch or remote; keeps clone/cache until cleanup).
+# Controlled solely by this switch (independent of auto_prompt_on_complete).
 auto_push_back_on_complete = true
 # Pop up an acceptance / cleanup prompt on connected Rex apps when a run finishes
+# (does NOT affect auto_push_back_on_complete or auto_close_finished_workers).
 auto_prompt_on_complete = true
 # Automatically open the live progress board split-pane below `<work> : Discuss`
 auto_open_board = true

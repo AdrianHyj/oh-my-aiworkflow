@@ -1,0 +1,207 @@
+{
+  "summary": "修复第1批：测试隔离（T1）→ 候选树、严格校验、失败识别与预算（T2–T4）→ 交付把关（T5）→ 文档（T6）。覆盖 F006 F007 F008 F009 F018 F021 F022 F023 F053 F062 F063 F064 F065 F066 F067 F068 F074 F075 F076 F080。",
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "测试隔离：统一支架、单元测试目录与真实 Rex 开关",
+      "description": "按 Spec「T1 测试隔离」实现（F062、F065、F064 样本部分、F063 入口部分）。细节见 ~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/group4.md 的对应小节和「B 测试策略」。\n1. 新建 tests/lib/harness.lua 与 tests/unit/，run_tests.lua 自动加载 tests/unit/*.lua，保留现有 15 项，支持 only=<关键字>。\n2. 加入 lua/、rex/、tests/ 全部 .lua 的 loadfile 语法检查。\n3. run_e2e.lua 与 run_gates_e2e.lua 没有 WF_ALLOW_LIVE_REX=1 时在任何副作用之前失败退出；两者改用隔离配置，测试 I、O 不再引用正式模型配置。这两个文件只做语法检查，不要运行。\n4. handoff.ensure_daemon_alive、board.watch、daemon.run_daemon 拒绝 cache_root 之外的 run_dir，比较前解析真实路径。\n5. bin/wf 的离线测试。\n后续任务都会在 tests/unit/ 下新增文件并使用本支架，接口要在 harness.lua 顶部写清楚。\n\n必须遵守：只用 `rex do \"$PWD/tests/run_tests.lua\"` 跑测试；禁止运行 tests/run_e2e.lua、tests/run_gates_e2e.lua、install.sh、wf 和其他 rex 命令，用户的 Rex 上有真实工作。沙箱里连不上 Rex 时如实写进结果报告，不要绕过。源码和测试里不要出现行首的 Git 冲突标记，也不要出现整行只有 7 个等号的行，需要时用字符串拼接。兼容 Lua 5.1，旧 state.json 缺字段时要有安全默认值。不要 git commit。确需改动 owns 之外、但与本任务行为直接相关的既有测试断言时可以改，并在结果报告里列出路径和原因。",
+      "complexity": "complex",
+      "complexity_reason": "影响全部测试入口，还要在三个启动点加保护，后续任务都依赖它",
+      "depends_on": [],
+      "owns": [
+        "tests/lib/",
+        "tests/unit/harness_selftest.lua",
+        "tests/run_tests.lua",
+        "tests/run_e2e.lua",
+        "tests/run_gates_e2e.lua",
+        "tests/fake_agent.sh",
+        "lua/handoff.lua",
+        "lua/board.lua",
+        "lua/daemon.lua"
+      ],
+      "test_points": [
+        "原有 15 项测试全部保留并通过，tests/unit/*.lua 被自动加载，加载失败算失败",
+        "同一秒创建两个临时目录互不相同，清理一个不影响另一个；没有归属标记的目录拒绝删除",
+        "未设 WF_ALLOW_LIVE_REX 时，两个端到端文件的开关检查在任何副作用之前失败；用静态检查或替身验证，不实际运行它们",
+        "make_cfg 产出的每个 profile 的 bin、work_root、cache_root 都在临时目录内，看板、弹窗、通知、自动推回默认关闭",
+        "ensure_daemon_alive 对 cache_root 之外的 run_dir 返回拒绝且没有调用 rex.exec.start；对 /tmp 与 /private/tmp 等价路径不误拒",
+        "bin/wf 经符号链接执行时传出的 cmd、repo_root 正确，含空格和中文的参数原样透传，无参数时走 wf_menu",
+        "合法计划、审查、裁决样本的字段与 schemas/*.json 的 required 完全一致"
+      ],
+      "accept_cmd": "export PATH=\"$HOME/.local/bin:$PATH\" && test -s tests/unit/harness_selftest.lua && rex do \"$PWD/tests/run_tests.lua\" && sh -n bin/wf && sh -n bin/wf-wrap",
+      "profile": null
+    },
+    {
+      "id": "T2",
+      "title": "送审补丁与提交内容使用同一棵候选树",
+      "description": "按 Spec「T2 送审与提交用同一棵树」实现（F021、F022、F023、F075）。细节和已验证过的 Git 命令见 ~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/group2.md 的 P1、F022、F023、F075 小节。重点：基准改为 task.base_sha；验收通过后再采一次作为送审补丁并记录 reviewed_tree；提交前核对；冲突标记只查补丁新增行；文件清单全部用 -z 解析。不要改动真实索引，不要用 rex.exec 的 env 选项传 GIT_INDEX_FILE，用 env 命令前缀。\n\n必须遵守：只用 `rex do \"$PWD/tests/run_tests.lua\"` 跑测试；禁止运行 tests/run_e2e.lua、tests/run_gates_e2e.lua、install.sh、wf 和其他 rex 命令，用户的 Rex 上有真实工作。沙箱里连不上 Rex 时如实写进结果报告，不要绕过。源码和测试里不要出现行首的 Git 冲突标记，也不要出现整行只有 7 个等号的行，需要时用字符串拼接。兼容 Lua 5.1，旧 state.json 缺字段时要有安全默认值。不要 git commit。确需改动 owns 之外、但与本任务行为直接相关的既有测试断言时可以改，并在结果报告里列出路径和原因。",
+      "complexity": "complex",
+      "complexity_reason": "改动门禁核心链路，涉及 Git 索引、返工与合回的多条路径",
+      "depends_on": [
+        "T1"
+      ],
+      "owns": [
+        "lua/git.lua",
+        "lua/verify.lua",
+        "lua/daemon.lua",
+        "tests/unit/candidate_tree.lua",
+        "tests/run_tests.lua"
+      ],
+      "test_points": [
+        "工人自行 commit 后，补丁、改动清单、越界检测仍包含该文件",
+        "验收命令新产生的未忽略文件出现在送审补丁里",
+        "审查后再改一个字节，finish_and_merge_task 不提交并回到验收；连续两次不一致停在闸门",
+        "中文名、带空格的新增、修改、删除文件都以原名出现，内容可见",
+        "指向树外的符号链接只显示链接目标，不含目标文件正文；二进制文件不输出正文",
+        "已有或新增的 7 个等号标题线放行；完整冲突块和只删了分隔线的残留块都被拦下",
+        "采集前后真实索引与 git status 结果不变",
+        "变基之后补丁仍含整个任务的改动；旧 state 缺 base_sha 或 reviewed_tree 时不崩溃",
+        "补丁超过 1 MiB 时截断并在头部注明"
+      ],
+      "accept_cmd": "export PATH=\"$HOME/.local/bin:$PATH\" && test -s tests/unit/candidate_tree.lua && rex do \"$PWD/tests/run_tests.lua\" && sh -n bin/wf && sh -n bin/wf-wrap",
+      "profile": null
+    },
+    {
+      "id": "T3",
+      "title": "审查、裁决与模型终态的严格校验",
+      "description": "按 Spec「T3 审查、裁决、终态的严格校验」实现（F006、F007、F068、F074）。细节见 ~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/group2.md 的 P4、F068 与 ~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/group3.md 的 F074；F006、F007 的位置见 ~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/findings-snapshot.md。审查的结构化分支和文本分支必须走同一个 parse_review。收紧校验后，受影响的测试样本要在本任务内同步更新为合法样本。\n\n必须遵守：只用 `rex do \"$PWD/tests/run_tests.lua\"` 跑测试；禁止运行 tests/run_e2e.lua、tests/run_gates_e2e.lua、install.sh、wf 和其他 rex 命令，用户的 Rex 上有真实工作。沙箱里连不上 Rex 时如实写进结果报告，不要绕过。源码和测试里不要出现行首的 Git 冲突标记，也不要出现整行只有 7 个等号的行，需要时用字符串拼接。兼容 Lua 5.1，旧 state.json 缺字段时要有安全默认值。不要 git commit。确需改动 owns 之外、但与本任务行为直接相关的既有测试断言时可以改，并在结果报告里列出路径和原因。",
+      "complexity": "complex",
+      "complexity_reason": "三家 CLI 的终态识别加上两层校验，影响重试与闸门",
+      "depends_on": [
+        "T1"
+      ],
+      "owns": [
+        "lua/verify.lua",
+        "lua/agent.lua",
+        "lua/util.lua",
+        "lua/daemon.lua",
+        "lua/main.lua",
+        "lua/state.lua",
+        "tests/unit/review_contract.lua",
+        "tests/run_tests.lua",
+        "tests/run_e2e.lua",
+        "tests/run_gates_e2e.lua",
+        "tests/lib/"
+      ],
+      "test_points": [
+        "审查合法样本通过；逐个删除必填字段、编号重复、severity 非法都被拒绝，结构化与文本两种输入结果一致",
+        "test_coverage_ok=false 且 findings 为空时自动补一条 major 并进入裁决，不会直接合回",
+        "verdict=pass 但含 blocker 时进入裁决",
+        "裁决漏掉一个编号、items 为空、编号重复、多出编号、未知动作、理由为空都被拒绝",
+        "全部 reject 但 decision 写 rework 时重算为 pass；含 fix 时为 rework；含 needs_spec_change 时优先",
+        "空 findings、items 归档为 []，缺失的 spec_change_reason 归档为 null，读回后仍是空表",
+        "三家 CLI 各有成功、错误终态、只有开头三种样本，错误和只有开头时 ok=false，汇总阶段不会把原始日志写成报告",
+        "日志里没有任何流式事件时旧的纯文本回退仍可用"
+      ],
+      "accept_cmd": "export PATH=\"$HOME/.local/bin:$PATH\" && test -s tests/unit/review_contract.lua && rex do \"$PWD/tests/run_tests.lua\" && sh -n bin/wf && sh -n bin/wf-wrap",
+      "profile": null
+    },
+    {
+      "id": "T4",
+      "title": "失败识别、范围上报与运行预算",
+      "description": "按 Spec「T4 失败识别、范围上报、预算」实现（F053、F066、F067、F076）。细节见 ~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/group3.md 的 F053、F067，以及 ~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/findings-snapshot.md 的 F066、F076。F066 复用现有 spec_change 闸门与 resolve action=unfreeze。预算闸门新增 extend_budget，追加后继续被拦下的那一步，不退回写码。换模型时的轮次计数不在本任务内。真实日志只能参考其格式，测试样例自己写，不要复制业务内容。\n\n必须遵守：只用 `rex do \"$PWD/tests/run_tests.lua\"` 跑测试；禁止运行 tests/run_e2e.lua、tests/run_gates_e2e.lua、install.sh、wf 和其他 rex 命令，用户的 Rex 上有真实工作。沙箱里连不上 Rex 时如实写进结果报告，不要绕过。源码和测试里不要出现行首的 Git 冲突标记，也不要出现整行只有 7 个等号的行，需要时用字符串拼接。兼容 Lua 5.1，旧 state.json 缺字段时要有安全默认值。不要 git commit。确需改动 owns 之外、但与本任务行为直接相关的既有测试断言时可以改，并在结果报告里列出路径和原因。",
+      "complexity": "complex",
+      "complexity_reason": "改动返工判断、闸门动作和时间口径，容易影响全自动流程",
+      "depends_on": [
+        "T1"
+      ],
+      "owns": [
+        "lua/util.lua",
+        "lua/verify.lua",
+        "lua/daemon.lua",
+        "lua/main.lua",
+        "lua/state.lua",
+        "lua/handoff.lua",
+        "rex/init.lua",
+        "config/models.toml",
+        "roles/code.md",
+        "tests/unit/failure_budget.lua",
+        "tests/run_tests.lua"
+      ],
+      "test_points": [
+        "失败用例相同、只有通过数和耗时不同的两份 pytest 输出签名相同，第 2 次即触发熔断",
+        "失败用例不同的两份输出签名不同；本仓库 FAIL 行格式和普通报错同样适用",
+        "验收失败且 result 含 NEEDS_SPEC_CHANGE 时停在 spec_change 闸门，不派下一轮，不计失败签名，等待原因含工人原话",
+        "标记内容为空、无、none，或只在正文中间提到时，不触发闸门",
+        "验收通过且含标记时照常进入审查，提示里带上这段话并记入 warnings",
+        "unfreeze 后任务继续，任务简报含上一轮 result 与测试日志路径",
+        "created_epoch 早于 5.5 小时但 busy_seconds 很小时仍可派发；busy_seconds 超限时停在预算闸门",
+        "extend_budget 后继续被拦下的审查或裁决，不重新写码，可多次追加",
+        "CR 四个列表全空、原因含换行和尾空格时，生成的文件没有行尾空格；汇总写入前同样处理"
+      ],
+      "accept_cmd": "export PATH=\"$HOME/.local/bin:$PATH\" && test -s tests/unit/failure_budget.lua && rex do \"$PWD/tests/run_tests.lua\" && sh -n bin/wf && sh -n bin/wf-wrap",
+      "profile": null
+    },
+    {
+      "id": "T5",
+      "title": "交付把关：没过关就不自动推回",
+      "description": "按 Spec「T5 交付把关」实现（F008、F009、F018、F080、F063 推回断言部分）。细节见 ~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/group1.md 的 F080、~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/group3.md 的 F009、~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/group4.md 的 F063，以及 ~/.aiworkflow/oh-my-aiworkflow/检查工作流/verify/findings-snapshot.md 的 F008、F018。判断函数只写一份，建议放新文件 lua/delivery.lua，守护进程、wf push-back、菜单、看板共用。正常路径必须仍然全自动推回并完成。拆分开关后，测试配置要显式关闭自动推回。\n\n必须遵守：只用 `rex do \"$PWD/tests/run_tests.lua\"` 跑测试；禁止运行 tests/run_e2e.lua、tests/run_gates_e2e.lua、install.sh、wf 和其他 rex 命令，用户的 Rex 上有真实工作。沙箱里连不上 Rex 时如实写进结果报告，不要绕过。源码和测试里不要出现行首的 Git 冲突标记，也不要出现整行只有 7 个等号的行，需要时用字符串拼接。兼容 Lua 5.1，旧 state.json 缺字段时要有安全默认值。不要 git commit。确需改动 owns 之外、但与本任务行为直接相关的既有测试断言时可以改，并在结果报告里列出路径和原因。",
+      "complexity": "complex",
+      "complexity_reason": "贯穿守护进程、命令行、菜单和看板，且不能破坏正常的全自动路径",
+      "depends_on": [
+        "T3",
+        "T4"
+      ],
+      "owns": [
+        "lua/delivery.lua",
+        "lua/daemon.lua",
+        "lua/main.lua",
+        "lua/dag.lua",
+        "lua/state.lua",
+        "lua/git.lua",
+        "lua/handoff.lua",
+        "lua/board.lua",
+        "lua/config.lua",
+        "rex/init.lua",
+        "config/models.toml",
+        "roles/summary.md",
+        "roles/discuss.md",
+        "tests/unit/delivery_gate.lua",
+        "tests/run_tests.lua",
+        "tests/run_e2e.lua",
+        "tests/run_gates_e2e.lua",
+        "tests/lib/"
+      ],
+      "test_points": [
+        "全部通过时仍自动汇总、推回并标 done，没有新增闸门",
+        "全量测试返回非零、超时、项目配置解析失败时停在 acceptance_failed，没有推回；retry 重跑，accept 后继续并留下记录",
+        "没有配置 test_cmd 时不拦，但 warnings 与汇总提示写明未配置全量测试",
+        "汇总为空、写入失败、提交失败时重试一次后停在 summary_failed；没有可提交内容算成功",
+        "有任务被跳过停在 partial_delivery，accept 后可推回；一个都没完成停在 nothing_delivered 且不提供 accept",
+        "approved_tasks 为逗号分隔字符串时正确解析；空、未知编号、依赖不闭合时在 clone 之前报错",
+        "dispatch 或 working 阶段、有在跑调用、被冻结时 wf push-back 被拒绝并列出原因，state、clone、原仓库不变",
+        "已完成且已推回时重复 push-back 仍成功；推回后原仓库当前分支 SHA、索引、未跟踪文件内容不变",
+        "验收之后需求分支又有 docs_dir 以外的提交时拒绝交付",
+        "自动推回与自动关窗各自只受自己的开关控制，auto_prompt_on_complete 不再影响它们",
+        "守护进程重启后闸门仍在，不重复通知、不重复推回"
+      ],
+      "accept_cmd": "export PATH=\"$HOME/.local/bin:$PATH\" && test -s tests/unit/delivery_gate.lua && rex do \"$PWD/tests/run_tests.lua\" && sh -n bin/wf && sh -n bin/wf-wrap",
+      "profile": null
+    },
+    {
+      "id": "T6",
+      "title": "同步 README、PRD 与 MEMORY",
+      "description": "按 Spec「T6 文档」更新文档。先读已合回的代码和测试，再写文档，命令、闸门名称、动作名称、配置项、测试项数都要与实现一致。写清：安全的离线测试与真实端到端测试的区别和 WF_ALLOW_LIVE_REX 开关；MEMORY.md 里写死原仓库绝对路径的测试命令改为 $PWD；交付条件与新闸门；预算只算实际运行时间；3 轮指一共 3 次写码；本批未覆盖的发现留待后续批次。只改文档，不改代码。\n\n必须遵守：只用 `rex do \"$PWD/tests/run_tests.lua\"` 跑测试；禁止运行 tests/run_e2e.lua、tests/run_gates_e2e.lua、install.sh、wf 和其他 rex 命令，用户的 Rex 上有真实工作。沙箱里连不上 Rex 时如实写进结果报告，不要绕过。源码和测试里不要出现行首的 Git 冲突标记，也不要出现整行只有 7 个等号的行，需要时用字符串拼接。兼容 Lua 5.1，旧 state.json 缺字段时要有安全默认值。不要 git commit。确需改动 owns 之外、但与本任务行为直接相关的既有测试断言时可以改，并在结果报告里列出路径和原因。",
+      "complexity": "simple",
+      "complexity_reason": "只改三份文档，行为已由前面的任务确定",
+      "depends_on": [
+        "T2",
+        "T5"
+      ],
+      "owns": [
+        "README.md",
+        "docs/PRD.md",
+        "docs/MEMORY.md"
+      ],
+      "test_points": [
+        "文档里的测试命令在 worktree 中可执行，且不会指向原仓库绝对路径",
+        "文档写明两个端到端文件默认拒绝运行及开关名称",
+        "新增闸门 acceptance_failed、summary_failed、partial_delivery、nothing_delivered 与动作 accept、extend_budget 都有说明",
+        "预算与轮次口径和代码一致",
+        "文档标明的测试项数与 run_tests.lua 实际输出一致"
+      ],
+      "accept_cmd": "export PATH=\"$HOME/.local/bin:$PATH\" && grep -q WF_ALLOW_LIVE_REX README.md && grep -q acceptance_failed docs/PRD.md && grep -q extend_budget docs/PRD.md && ! grep -nE \"rex do /Users/[^ ]*/tests/\" README.md docs/PRD.md docs/MEMORY.md && rex do \"$PWD/tests/run_tests.lua\"",
+      "profile": null
+    }
+  ]
+}

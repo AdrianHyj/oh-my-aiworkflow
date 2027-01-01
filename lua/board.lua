@@ -8,6 +8,7 @@
 
 local util = require("util")
 local state = require("state")
+local dag = require("dag")
 local rexc = require("rex_compat")
 local stream_view = require("stream_view")
 local handoff = require("handoff")
@@ -620,8 +621,10 @@ function M.render_run_box(cfg, rdir, st, opts)
   local border_col = has_alert and "yellow" or (st.stage == "done" and "green" or "dim")
 
   local task_order = st.task_order or {}
-  local total_tasks = #task_order
-  local done_tasks = 0
+  local stats = dag.completion_stats(st)
+  local total_tasks = stats.total
+  local done_tasks = stats.done
+  local skipped_tasks = stats.skipped
   local active_by_task = {}
   local pr_active_rec = nil
   local loose_runs = {}
@@ -634,18 +637,15 @@ function M.render_run_box(cfg, rdir, st, opts)
       loose_runs[#loose_runs + 1] = rec
     end
   end
-  for _, tid in ipairs(task_order) do
-    local t = st.tasks and st.tasks[tid]
-    if t and (t.status == "done" or t.status == "skipped") then
-      done_tasks = done_tasks + 1
-    end
-  end
 
   local conductor_prof = (st.overrides and st.overrides.discuss)
     or (cfg and cfg.roles and cfg.roles.discuss and cfg.roles.discuss.profile)
     or "claude_opus"
   local stage_txt = STAGE_LABELS[st.stage] or tostring(st.stage or "-")
   local pbar = make_progress_bar(done_tasks, total_tasks, compact and 6 or 10)
+  if skipped_tasks > 0 then
+    pbar = pbar .. string.format(" 跳过:%d", skipped_tasks)
+  end
 
   local top_title = compact
     and string.format("看板 · %s · %s", tostring(st.work or st.run_id or ""), clock_str)
@@ -673,7 +673,9 @@ function M.render_run_box(cfg, rdir, st, opts)
 
   -- Alert / Gate / Completion banner
   if st.stage == "done" then
-    local msg = string.format("✓ 项目已全部完成并推回原仓库分支 %s（完整验收汇报见上方 Discuss 对话框底部）", tostring(st.branch or "-"))
+    local msg = skipped_tasks > 0
+      and string.format("✓ 部分交付已完成（完成 %d，跳过 %d）并推回原仓库分支 %s（完整验收汇报见上方 Discuss 对话框底部）", done_tasks, skipped_tasks, tostring(st.branch or "-"))
+      or string.format("✓ 项目已全部完成并推回原仓库分支 %s（完整验收汇报见上方 Discuss 对话框底部）", tostring(st.branch or "-"))
     header_lines[#header_lines + 1] = box_row(paint(M.clip_plain(msg, inner_w), "bgreen"), inner_w, border_col)
   elseif st.conductor_paused then
     local msg = "⏸ 指挥超额暂停(已锁切换): " .. tostring(st.freeze_reason or "")
@@ -1307,6 +1309,11 @@ end
 
 function M.watch(cfg, rdir, opts)
   opts = opts or {}
+  local ok_dir, real_or_err = handoff.check_run_dir_in_cache_root(cfg, rdir)
+  if not ok_dir then
+    return nil, real_or_err
+  end
+  rdir = real_or_err
   local interval = math.max(1, tonumber(opts.interval) or 2)
   local block_id = (opts.block_id and opts.block_id ~= "") and opts.block_id or nil
   local max_ticks = tonumber(opts.max_ticks)
@@ -1334,7 +1341,10 @@ function M.watch(cfg, rdir, opts)
     end
 
     -- Mutual liveness watchdog: if `wf_daemon` ever died unexpectedly during active execution, auto-resurrect it!
-    if (tick_num % 3 == 0)
+    -- Enabled by default in production; disabled only when cfg.settings.board_auto_start_daemon == false.
+    local allow_auto_start_daemon = not (cfg and cfg.settings and cfg.settings.board_auto_start_daemon == false)
+    if allow_auto_start_daemon
+      and (tick_num % 3 == 0)
       and cfg and cfg._repo_root
       and st.is_git ~= false
       and st.cloned == true
@@ -1342,7 +1352,7 @@ function M.watch(cfg, rdir, opts)
       and not st.waiting_human
       and not st.conductor_paused
     then
-      pcall(handoff.ensure_daemon_alive, cfg._repo_root, rdir, st)
+      pcall(handoff.ensure_daemon_alive, cfg._repo_root, rdir, st, cfg)
     end
 
     local cols, rows, has_client = 109, 16, false
@@ -1432,29 +1442,33 @@ function M.watch(cfg, rdir, opts)
     buf[#buf + 1] = "\27[J"
 
     -- Emit native Rex desktop / iOS push notification (OSC 777) on new waiting gates or completion!
+    -- Preserves existing behavior by default; disabled only when cfg.settings.board_desktop_notifications == false.
+    local allow_desktop_notify = not (cfg and cfg.settings and cfg.settings.board_desktop_notifications == false)
     local cur_sig = nil
     local n_title, n_body = nil, nil
-    if st.stage == "done" then
-      cur_sig = "done:" .. tostring(st.branch or "")
-      n_title = tostring(st.work or st.run_id) .. " · 已全部完成"
-      n_body = "分支 " .. tostring(st.branch or "-") .. " 已推回原仓库，指挥已完成验收汇报"
-    elseif st.waiting_human then
-      cur_sig = "wait:" .. tostring(st.waiting_kind) .. ":" .. tostring(st.waiting_reason or ""):sub(1, 48)
-      if st.waiting_kind == "acceptance" then
-        n_title = tostring(st.work or st.run_id) .. " · 待你验收"
-        n_body = "全部子任务已完成并生成汇总报告，请回 Discuss 回复指挥"
-      else
-        n_title = tostring(st.work or st.run_id) .. " · 需你拍板 (" .. tostring(st.waiting_kind) .. ")"
-        n_body = osc777_clean(st.waiting_reason or "指挥正在 Discuss 等你回复")
+    if allow_desktop_notify then
+      if st.stage == "done" then
+        cur_sig = "done:" .. tostring(st.branch or "")
+        n_title = tostring(st.work or st.run_id) .. " · 已全部完成"
+        n_body = "分支 " .. tostring(st.branch or "-") .. " 已推回原仓库，指挥已完成验收汇报"
+      elseif st.waiting_human then
+        cur_sig = "wait:" .. tostring(st.waiting_kind) .. ":" .. tostring(st.waiting_reason or ""):sub(1, 48)
+        if st.waiting_kind == "acceptance" then
+          n_title = tostring(st.work or st.run_id) .. " · 待你验收"
+          n_body = "全部子任务已完成并生成汇总报告，请回 Discuss 回复指挥"
+        else
+          n_title = tostring(st.work or st.run_id) .. " · 需你拍板 (" .. tostring(st.waiting_kind) .. ")"
+          n_body = osc777_clean(st.waiting_reason or "指挥正在 Discuss 等你回复")
+        end
       end
-    end
-    if cur_sig and cur_sig ~= last_desktop_sig then
-      if tick_num > 1 or st.waiting_human then
-        buf[#buf + 1] = string.format("\27]777;notify;%s;%s\7", osc777_clean(n_title), osc777_clean(n_body))
+      if cur_sig and cur_sig ~= last_desktop_sig then
+        if tick_num > 1 or st.waiting_human then
+          buf[#buf + 1] = string.format("\27]777;notify;%s;%s\7", osc777_clean(n_title), osc777_clean(n_body))
+        end
+        last_desktop_sig = cur_sig
+      elseif not cur_sig then
+        last_desktop_sig = nil
       end
-      last_desktop_sig = cur_sig
-    elseif not cur_sig then
-      last_desktop_sig = nil
     end
 
     io.write(table.concat(buf))

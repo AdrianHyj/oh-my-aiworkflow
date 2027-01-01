@@ -241,6 +241,112 @@ function M.all_done(st)
   return true
 end
 
+-- Compute completion breakdown separating genuinely completed ("done") tasks from "skipped" tasks.
+function M.completion_stats(st)
+  local order = (type(st) == "table" and type(st.task_order) == "table") and st.task_order or {}
+  local tasks = (type(st) == "table" and type(st.tasks) == "table") and st.tasks or {}
+  local done_ids = {}
+  local skipped_ids = {}
+  local unfinished_ids = {}
+  for _, tid in ipairs(order) do
+    local t = tasks[tid]
+    if t and t.status == "done" then
+      done_ids[#done_ids + 1] = tid
+    elseif t and t.status == "skipped" then
+      skipped_ids[#skipped_ids + 1] = tid
+    else
+      unfinished_ids[#unfinished_ids + 1] = tid
+    end
+  end
+  return {
+    total = #order,
+    done = #done_ids,
+    skipped = #skipped_ids,
+    unfinished = #unfinished_ids,
+    done_ids = done_ids,
+    skipped_ids = skipped_ids,
+    unfinished_ids = unfinished_ids,
+  }
+end
+
+-- Parse & validate approved_tasks (comma-separated string or array of task IDs) BEFORE cloning.
+-- Returns: approved_set (table<id, true>) and approved_list (ordered array), or nil, err_message.
+function M.validate_approved_tasks(st, raw_approved)
+  local tasks = (type(st) == "table" and type(st.tasks) == "table") and st.tasks or {}
+  local order = (type(st) == "table" and type(st.task_order) == "table") and st.task_order or {}
+  if #order == 0 then
+    return nil, "no tasks loaded"
+  end
+
+  local parsed = {}
+  if type(raw_approved) == "string" then
+    for tok in raw_approved:gmatch("[^,]+") do
+      local trimmed = util.trim(tok)
+      if trimmed ~= "" then
+        parsed[#parsed + 1] = trimmed
+      end
+    end
+  elseif type(raw_approved) == "table" then
+    local count = 0
+    for k in pairs(raw_approved) do
+      count = count + 1
+      if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+        return nil, "approved_tasks must be a comma-separated string or array of task IDs"
+      end
+    end
+    for i = 1, count do
+      local v = raw_approved[i]
+      if type(v) ~= "string" or util.trim(v) == "" then
+        return nil, string.format("approved_tasks[%d] must be a non-empty task ID string", i)
+      end
+      parsed[#parsed + 1] = util.trim(v)
+    end
+  else
+    return nil, "approved_tasks must be a comma-separated string or array of task IDs"
+  end
+
+  if #parsed == 0 then
+    return nil, "approved_tasks must not be empty (select at least one task)"
+  end
+
+  local approved_set = {}
+  local approved_list = {}
+  local unknown = {}
+  local unknown_seen = {}
+  for _, tid in ipairs(parsed) do
+    if not tasks[tid] then
+      if not unknown_seen[tid] then
+        unknown_seen[tid] = true
+        unknown[#unknown + 1] = tid
+      end
+    elseif not approved_set[tid] then
+      approved_set[tid] = true
+      approved_list[#approved_list + 1] = tid
+    end
+  end
+  if #unknown > 0 then
+    return nil, "approved_tasks contains unknown task ID(s): " .. table.concat(unknown, ", ")
+  end
+
+  -- Enforce dependency closure: every dependency of an approved task must either
+  -- also be in approved_set or already be "done".
+  local missing_deps = {}
+  for _, tid in ipairs(approved_list) do
+    local t = tasks[tid]
+    for _, dep in ipairs((t and t.depends_on) or {}) do
+      local dt = tasks[dep]
+      if not approved_set[dep] and not (dt and dt.status == "done") then
+        missing_deps[#missing_deps + 1] = string.format("%s depends on unapproved %s", tid, tostring(dep))
+      end
+    end
+  end
+  if #missing_deps > 0 then
+    return nil, "approved_tasks dependency closure violated: " .. table.concat(missing_deps, "; ")
+  end
+
+  return approved_set, approved_list
+end
+
 -- Classify CR (Change Request) impact against current DAG tasks
 function M.classify_cr_impact(st, impacted_ids)
   local impacted_set = {}

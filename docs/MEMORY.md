@@ -69,33 +69,44 @@
 
 ---
 
-## 3. 全套自动化回归测试（共 33 项，全部 0 失败）
+## 3. 回归测试
+
+### 日常开发与验收
+
+在当前仓库或 worktree 根目录运行 **118 项离线测试**（配合 `rex config check` 静态检查 `bindings: 0, actions: 16, 0 error`）。保持命令使用 `"$PWD"`，确保加载当前 worktree 的代码和测试。在 Rex 的 Lua 环境中使用带归属标记的临时目录、假模型程序和桩函数隔离测试。
 
 ```sh
-# 1. Rex 配置静态检查（期望 bindings: 0, actions: 16, 0 error）
 rex config check
-
-# 2. 单元测试（16 项：TOML、报错签名、DAG/锁文件/冻结、CR、模型切换/严格不降级/零记忆 CLI 参数、熔断+方案难度评审重算、worktree 生命周期、wf-wrap、越界、中文 UTF-8、state 并发锁合并、看板宽屏+41列手机窄屏+动态高度比例+PR 评审专行渲染、三家 CLI stream-json 解析与实时动作格式化、角色契约 Deslop/先红后绿/物理实证/防回归棘轮检查）
-rex do /Users/adrian/Documents/oh-my-aiworkflow/tests/run_tests.lua
-
-# 3. 基础全链路 E2E（1 项：T1 || T2 -> review/triage/reject -> FF+rebase -> T3 -> summary -> push-back）
-rex do /Users/adrian/Documents/oh-my-aiworkflow/tests/run_e2e.lua
-
-# 4. 全量闸门、移交、开工前零记忆方案评审、超额卡停、零沉默与窗口恢复 E2E（16 项：
-#    A 工人超额卡停与手动切换、B 显式开启自动降级策略校验、C CR 冻结/解冻、D 停滞熔断、E 合并冲突返工、
-#    F rebase 合并重测失败返工、G 越界/锁文件/预算/崩溃恢复、H 实时后台 wf_daemon + OSC 7501 + 锁释放、
-#    I CLI 全命令 + 延迟 clone + 非 git + 空目录 + cleanup 退锁等待 + discard 关工作区、
-#    J 中途切换指挥记忆/文档交接 + 在跑工人接管 + ACK 关旧窗、K 新指挥未写 ACK 崩溃自动回滚、
-#    L 指挥超额软停机 + 硬锁切换 + 恢复排空队列、
-#    M 全闭环 wf review-plan -> wf start -> 并行写码 -> 审查偶发故障自愈 -> 自动推回原仓库 stage=done、
-#    N 零沉默保障：孤儿 verifying 自愈 + 跳过依赖死锁转显式闸门 + Discuss 吞回车自动补发直到指挥确认响应、
-#    O 同窗口连续新任务：wf new reuse_discuss=true 按窗格继承指挥模型并归档旧讨论壳 + 自动关旧看板与残留块 + 动态紧凑分屏 + 已关工作区自动重建恢复、
-#    P 开工前零记忆 plan_review 门禁：拦截未评审直接 wf start + claude_fable 超额不降级立即卡停上报指挥 + 人工批准切 claude_opus/xhigh + 同模型 --no-session-persistence 零记忆冷启动 + 难度错配审查与修订后同步归档）
-rex do /Users/adrian/Documents/oh-my-aiworkflow/tests/run_gates_e2e.lua
+rex do "$PWD/tests/run_tests.lua"
 ```
+
+离线入口包含 17 项核心回归（覆盖 TOML、DAG、CR、模型切换/严格不降级/零记忆 CLI 参数、方案难度评审重算、worktree、`wf-wrap`、状态锁合并、看板动态高度比例与 `PR` 评审专行、流式输出、全仓 Lua 语法检查以及角色契约 Deslop/先红后绿/物理实证/防回归棘轮检查），外加自动加载的 `tests/unit/*.lua`（101 项测试，覆盖隔离支架、候选树、审查裁决、失败与预算、交付闸门）。
+
+### 专用 Rex 服务上的端到端测试
+
+`tests/run_e2e.lua` 的 1 项测试覆盖基础分发、合回、汇总与推回。`tests/run_gates_e2e.lua` 的 16 项测试（A–P）覆盖额度超额卡停与切换、CR 冻结、合并重测、真实后台守护进程、CLI 推回与清理检查、指挥移交 ACK 与回滚、开工前零记忆 `plan_review` 门禁、无人值守闭环、零沉默唤醒、同窗连续新需求清理及已关工作区恢复。两者使用假模型和临时配置，在真实 Rex 服务上创建测试会话。两个入口默认在产生副作用前拒绝运行。仅在专用的独立 Rex 服务上，从当前 worktree 根目录显式开启。
+
+```sh
+WF_ALLOW_LIVE_REX=1 rex do "$PWD/tests/run_e2e.lua"
+WF_ALLOW_LIVE_REX=1 rex do "$PWD/tests/run_gates_e2e.lua"
+```
+
+第 1 批验收只执行离线入口。沙箱无法连接 Rex 时，在结果报告中记录错误，由编排器在沙箱外执行同一离线命令。
 
 ---
 
-## 4. 旧版 v1 归档与回溯记录
+## 4. 第 1 批验收、恢复与交付
+
+- 任务内 `accept_cmd` 通过后重新采集送审候选树，提交前核对同一棵树。需求分支交付前再按项目 `test_cmd` 全量验收，验收信息写入 `state.json` 的 `acceptance`。未配置命令时在告警和汇总写「未配置全量测试」。
+- `partial_delivery` 表示至少完成一项且有跳过项。可 `retry` 恢复跳过任务，或 `accept` 部分交付后继续。`nothing_delivered` 表示完成数为 0，只提供 `retry` 和 `abort`。
+- `acceptance_failed` 停在全量测试失败、超时或配置错误，可重试验收，或在验收基线有效时接受现状。验收前分支或工作树校验失败时先修复，再重试。`summary_failed` 表示汇总生成或归档经重试仍失败，或交付前发现有效汇总缺失，可重试或接受缺少有效汇总。上述闸门均可用 `abort` 终止。
+- 用 `wf resolve run_dir="<运行目录>" action=accept` 确认闸门，接受记录写入状态，并在有可归档的汇总时写入汇总。自动推回、`wf push-back` 和菜单都要求所有任务结束、至少完成一项、接受任何跳过项、有有效验收和汇总（或相应确认），并且没有在跑的调用、人工接管、并发推回、派发冻结或指挥暂停。验收后需求分支在 `docs_dir` 以外有变更，或历史偏离验收基线，需重新验收。
+- 自动推回用 `auto_push_back_on_complete`，自动关闭已结束的工人窗用 `auto_close_finished_workers`。两者独立于完成提示 `auto_prompt_on_complete`。
+- `max_run_seconds` 以 `busy_seconds` 为准，只累计模型调用或测试在运行的时间。并行区间只计一次，讨论、等人、守护进程停止和单独运行 `setup_cmd` 的时间排除在外。遇到 `budget` 闸门可用 `wf resolve run_dir="<运行目录>" action=extend_budget` 为设有上限的 `max_total_invocations` 和 `max_run_seconds` 各追加一份原额度并续跑被拦下的步骤，也可选 `abort`。
+- 默认 `max_rounds = 3` 指首次写码加至多两次自动返工。换模型时的轮次计数留到第 4 批。其余 64 条发现留待第 2–5 批，范围见 [PRD 的批次边界](PRD.md#批次边界)。
+
+---
+
+## 5. 旧版 v1 归档与回溯记录
 
 - 旧版 v1 已完整归档于本仓库 `archive/v1-main`、`archive/v1-task-parallel` 分支及远端 `v1-final` Git 标签（如需查阅旧版设计或脚本，可随时通过 `git show v1-final:docs/decisions.md` 或 `git log archive/v1-task-parallel` 无损读取）。
