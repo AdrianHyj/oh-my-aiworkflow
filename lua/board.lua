@@ -307,10 +307,15 @@ local function build_task_view(cfg, rdir, st, tid, t, arec, opts, wt_cache)
   local now_ep = opts.now_epoch or os.time()
   local inspect_wt = (opts.inspect_worktrees ~= false)
   local rnd = tonumber((arec and arec.round) or t.round) or 0
-  local max_r = (cfg and cfg.settings and cfg.settings.max_rounds) or 3
+  local base_max_r = (cfg and cfg.settings and tonumber(cfg.settings.max_rounds)) or 3
+  local ov_max_r = tonumber(t.max_rounds_override) or 0
+  local max_r = (ov_max_r > base_max_r) and ov_max_r or base_max_r
+  local is_locked_round = (type(t.locked_convergence) == "table" and t.locked_convergence.active == true)
+    and (rnd >= (tonumber(t.locked_convergence.target_round) or 4))
   local art = (opts.inspect_artifacts ~= false) and inspect_task_artifacts(rdir, tid, math.max(1, rnd)) or {}
   local coder_prof = resolve_coder_label(cfg, st, t)
   local rev_prof = (st.overrides and st.overrides.review) or (cfg and cfg.roles and cfg.roles.review and cfg.roles.review.profile) or "codex_astra"
+  local arb_prof = (st.overrides and st.overrides.review_arbiter) or (cfg and cfg.roles and cfg.roles.review_arbiter and cfg.roles.review_arbiter.profile) or "claude_fable"
   local cond_prof = (st.overrides and st.overrides.triage) or (st.overrides and st.overrides.discuss) or (cfg and cfg.roles and cfg.roles.triage and cfg.roles.triage.profile) or "claude_opus"
 
   local raw_status = t.status or "pending"
@@ -318,12 +323,13 @@ local function build_task_view(cfg, rdir, st, tid, t, arec, opts, wt_cache)
     if arec.phase == "code" then raw_status = "working"
     elseif arec.phase == "review" then raw_status = "reviewing"
     elseif arec.phase == "triage" then raw_status = "triaging"
+    elseif arec.phase == "review_arbiter" then raw_status = "arbitrating"
     end
   end
   if t.waiting_human then raw_status = "waiting" end
 
   local wt_info = nil
-  if inspect_wt and t.worktree_dir and (raw_status == "working" or raw_status == "verifying" or raw_status == "testing" or raw_status == "reviewing" or raw_status == "triaging" or raw_status == "waiting" or raw_status == "awaiting_conductor") then
+  if inspect_wt and t.worktree_dir and (raw_status == "working" or raw_status == "verifying" or raw_status == "testing" or raw_status == "reviewing" or raw_status == "triaging" or raw_status == "arbitrating" or raw_status == "waiting" or raw_status == "awaiting_conductor") then
     wt_info = inspect_worktree(t.worktree_dir, wt_cache)
   end
   local owns_cnt = #(t.owns or {})
@@ -379,7 +385,7 @@ local function build_task_view(cfg, rdir, st, tid, t, arec, opts, wt_cache)
 
   elseif raw_status == "working" then
     step_bar = "[■□□□] 1/4"
-    status_short = "● 写代码中"
+    status_short = is_locked_round and "● 锁定返工" or "● 写代码中"
     color = "bcyan"
     local p_name = (arec and arec.profile_name) or coder_prof
     agent_now = p_name
@@ -412,13 +418,23 @@ local function build_task_view(cfg, rdir, st, tid, t, arec, opts, wt_cache)
 
   elseif raw_status == "reviewing" then
     step_bar = "[■■■□] 3/4"
-    status_short = "● 独立审查"
+    status_short = is_locked_round and "● 锁定核销" or "● 独立审查"
     color = "blue"
-    local p_name = (arec and arec.profile_name) or rev_prof
+    local p_name = (arec and arec.profile_name) or ((is_locked_round and t.locked_convergence and t.locked_convergence.review_mode == "arbiter_takeover") and arb_prof or rev_prof)
     agent_now = p_name
     local test_ok = art.test_summary and ("测试已过(" .. art.test_summary .. ") · ") or "测试已通过 · "
     local fcnt = wt_info and (tostring(wt_info.count) .. " 个改动文件") or "补丁 diff"
-    doing_what = string.format("%s%s 正在全新只读会话中审查 %s", test_ok, resolve_profile_detail(cfg, p_name), fcnt)
+    local mode_tag = is_locked_round and "按总审锁定核销清单审查 " or "正在全新只读会话中审查 "
+    doing_what = string.format("%s%s %s%s", test_ok, resolve_profile_detail(cfg, p_name), mode_tag, fcnt)
+
+  elseif raw_status == "arbitrating" then
+    step_bar = "[■■■●]仲裁"
+    status_short = "● 独立总审"
+    color = "bcyan"
+    local p_name = (arec and arec.profile_name) or arb_prof
+    agent_now = p_name
+    local rev_cnt = art.review_count and (tostring(art.review_count) .. " 条审查意见") or "第 3 轮审查结果"
+    doing_what = string.format("%s 正在零记忆审判 %s 是否扩散并制定第 %d 轮锁定核销方案", resolve_profile_detail(cfg, p_name), rev_cnt, math.max(3, rnd) + 1)
 
   elseif raw_status == "triaging" then
     step_bar = "[■■■●] 4/4"

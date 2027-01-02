@@ -459,11 +459,18 @@ local function do_wf_override(_ctx, args)
   local role = args.role
   if not role then
     local cur_cond = (st and st.overrides and st.overrides.discuss) or (cfg.roles.discuss and cfg.roles.discuss.profile) or "claude_opus"
+    local cur_arb = (st and st.overrides and st.overrides.plan_review) or (cfg.roles.plan_review and cfg.roles.plan_review.profile) or "claude_fable"
     local ritems = {
       {
         id = "conductor",
         title = "conductor (指挥 · 全套移交)",
         subtitle = "统一接管 讨论 + 分拆 + 审查裁决 + 汇总，打包交接记忆/文档并接管在跑任务 (当前: " .. cur_cond .. ")",
+        icon = "star",
+      },
+      {
+        id = "arbiter",
+        title = "arbiter (独立总审 · 双任务统一切换)",
+        subtitle = "统一切换 任务①开工前方案与难度评审 + 任务②超3次审查防扩散仲裁与收敛重定 (当前: " .. cur_arb .. ")",
         icon = "star",
       },
     }

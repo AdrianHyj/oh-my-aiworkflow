@@ -1,0 +1,65 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision",
+    "summary",
+    "review_mode",
+    "review_mode_reason",
+    "spec_change_reason",
+    "ratchet_suggestion",
+    "items"
+  ],
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": ["pass", "converge_rework", "needs_spec_change"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "review_mode": {
+      "type": "string",
+      "enum": ["locked_checklist", "arbiter_takeover"]
+    },
+    "review_mode_reason": {
+      "type": "string"
+    },
+    "spec_change_reason": {
+      "type": ["string", "null"]
+    },
+    "ratchet_suggestion": {
+      "type": ["string", "null"]
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "finding_id",
+          "classification",
+          "reason",
+          "fix_instruction",
+          "behavior_assertion",
+          "target_files"
+        ],
+        "properties": {
+          "finding_id": { "type": "string" },
+          "classification": {
+            "type": "string",
+            "enum": ["must_fix", "scope_creep_reject", "needs_spec_change"]
+          },
+          "reason": { "type": "string" },
+          "fix_instruction": { "type": ["string", "null"] },
+          "behavior_assertion": { "type": ["string", "null"] },
+          "target_files": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

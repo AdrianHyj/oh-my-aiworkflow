@@ -1,7 +1,7 @@
 # oh-my-aiworkflow v2 — PRD 与架构规范
 
 > **状态（截至 2026-12-31）**：
-> - 已正式归档 v1（`archive/v1-main`、`archive/v1-task-parallel` 与标签 `v1-final`）并部署激活于 `/Users/adrian/Documents/oh-my-aiworkflow` 主分支（16 个 `wf_*` action，0 全局快捷键绑定），通过 **121 项离线回归测试**（全量隔离支架与零会话泄漏守卫、候选树一致性、审查裁决契约与原地重试、失败识别与 0-token 网络瞬断阶梯退避、运行预算、交付把关、角色契约护栏及全仓语法校验；专用 Rex 服务另备 1 + 16 项端到端测试，详见第 6 节）；后续演进统一遵循新分支 + GitHub PR 审核合入规范。
+> - 已正式归档 v1（`archive/v1-main`、`archive/v1-task-parallel` 与标签 `v1-final`）并部署激活于 `/Users/adrian/Documents/oh-my-aiworkflow` 主分支（16 个 `wf_*` action，0 全局快捷键绑定），通过 **125 项离线回归测试**（全量隔离支架与零会话泄漏守卫、候选树一致性、审查裁决契约、独立总审超轮次防扩散仲裁与总审锁定核销模式、失败识别与 0-token 网络瞬断阶梯退避、运行预算、交付把关、角色契约护栏及全仓语法校验；专用 Rex 服务另备 1 + 16 项端到端测试，详见第 6 节）；后续演进统一遵循新分支 + GitHub PR 审核合入规范。
 > - 已在真实生产项目 `Project_My_Daily_News` 连续跑通 `日报优化`、`早报优化`、`早报容量调优`、`午报问题` 四轮完整需求交付。
 
 ---
@@ -40,7 +40,7 @@
 | **3.5 方案与难度评审** | 全新零记忆 `plan_review`（默认 `claude_fable` `xhigh`，备选 `claude_opus` `xhigh`） | `02-plan-review.json` + `02-plan-review.md` | 通过 `wf review-plan` 启动**零记忆独立会话**，看板同步展开 `PR` 专行实时展示评审动作与跳秒；逐任务核验 `complexity` 评级（决定派给哪个写码模型）、拆解边界与缺陷修复任务的“先红后绿”复现门禁，存在 `blocker`/`major`、难度错配或复现门禁缺失时强制标 `revise`；审完进入 `plan_approval` 等用户最终拍板（未评审直接调 `wf start` 会被硬拦截；超额不降级，直接卡停通知指挥汇报用户） |
 | **4. 分发** | 用户同意开工后 `wf start` → `wf_daemon` (`dag.ready_tasks`) | `~/aiw/<project>/<work>.worktrees/1..N/` + `tasks/<T*>/task.md` | 重新同步最新 `02-plan.json`，本地 clone 并归档 `01-spec.md` / `02-plan.json` / `02-plan-review.md`；并发上限 `max_parallel_tasks = 3`；同时满足依赖已完成、`owns` 互不重叠、无在跑锁文件任务才派发 |
 | **5. 工作** | `code_simple`（默认 `codex_sol` `xhigh`） / `code_complex`（默认 `agy_neon`） | 工作区代码与测试改动 + `result-<N>.md` | 严禁工人执行 `git commit`/`push`；强制执行 Deslop 三条红线（禁 Mock 掉被测主体的假单测、禁静默吞异常与硬编码特判、禁流水账废话注释与僵尸代码）、缺陷修复“先红后绿”复现验证及 `result-<N>.md` 物理行为实证（Prove It Works）；开发标签页实时流式展示读写与测试动作，跑完即自动关闭；返工/暂停恢复/超额卡停原地保留校验过的脏 worktree 与未提交改动 |
-| **6. 检验** | ① 编排器确定性测试 → ② 零记忆 `review` → ③ 指挥 `triage` | `diff-<N>.patch`、`test-<N>.log`、`review-<N>.json`、`triage-<N>.json` | ① 脚本检查冲突标记和 `scope_drift`，运行 `accept_cmd`，通过后重新采集候选树送审；② 全新零记忆只读会话审查（含 untracked 新文件、外部行为契约覆盖度与 Deslop 三条红线核验）；③ 有 finding 时逐条裁决 `fix` / `reject` / `needs_spec_change`，脚本按条目重算结论；提交前校验候选树与送审一致，需求分支动过则先 rebase 并合并重测全绿才推进；偶发非额度抖动自愈重试 1 次，额度耗尽立即卡停上报 |
+| **6. 检验** | ① 编排器确定性测试 → ② 零记忆 `review` → ③ 指挥 `triage`（或第 3 次未过时委派**独立总审 `review_arbiter`**） | `diff-<N>.patch`、`test-<N>.log`、`review-<N>.json`、`triage-<N>.json` / `arbiter-<N>.md` | ① 脚本检查冲突标记和 `scope_drift`，运行 `accept_cmd`，通过后重新采集候选树送审；② 全新零记忆只读会话审查（含 untracked 新文件、外部行为契约覆盖度与 Deslop 三条红线核验）；③ 前 2 轮有 finding 时由指挥 `triage` 裁决，**第 3 次审查仍未收敛时直接委派零记忆独立总审（`review_arbiter`）审判审查内容是否范围扩散**：全属扩散则当场 `pass` 合回，确有真缺陷则封存扩散黑名单并将第 4 轮返工与复审切换为遵循 `@poteto` 工程护栏的**总审锁定核销模式（Locked-Checklist Mode）**（支持总审动态接管闭环复审）；提交前校验候选树一致，需求分支动过则先 rebase 并合并重测全绿才推进 |
 | **7. 汇总与交付** | 编排器全量验收 → 指挥 `summary` → 推回本地原仓库 | `acceptance-test.log`（运行测试时）、`03-summary.md`、原仓库本地分支 `aiw/<work>` | 按下述交付条件校验；汇总报告除任务矩阵外提炼物理行为实证、核心不变式影响确认及（返工或抓出共性隐患时的）Review-to-Lint ≤10 行防回归棘轮建议；通过后按配置自动推回或等待手动推回，完成后标记 `done`，通过现有 `Discuss` 与 OSC 777 通知机制通报。 |
 
 ### 交付条件
@@ -97,7 +97,9 @@
 ### 默认 Profile 与职责分配
 - **Profiles**：`agy_carbon`（`gemini-4-carbon-high`）、`claude_fable`（`claude-fable-5-2`, `xhigh`）、`claude_opus`（`claude-opus-5-6`, `xhigh`）、`claude_sonnet`（`sonnet`）、`agy_neon`（`gemini-4-neon-high`）、`codex_sol`（`gpt-6.2-sol`, `xhigh`）、`codex_astra`（`gpt-6.3-astra`, `high`）。
 - **指挥职责组（`conductor`）**：`discuss` + `plan` + `triage` + `summary` 统一联动（**默认 `agy_carbon`，第一备选 `claude_opus`**，后续 `codex_astra → agy_neon`）。
-- **开工前方案与难度评审（`plan_review`）**：**默认 `claude_fable`（`xhigh`），备选 `claude_opus`（`xhigh`）**；强制 `fresh_session = true`（全新零记忆只读会话，即使指挥与评审同模型也绝不共享上下文记忆）。
+- **独立总审职责组（`arbiter`：双任务统一联动）**：**默认 `claude_fable`（`xhigh`），第一备选 `claude_opus`（`xhigh`）**；强制 `fresh_session = true` 全新零记忆只读会话：
+  1. **任务 ① 开工前方案与难度评审（`plan_review`）**：核查方案完整性、`owns` 拆解边界及决定写码模型路由的 `complexity` 评级；
+  2. **任务 ② 超轮次审查防扩散仲裁与收敛方案重定（`review_arbiter`）**：当子任务第 3 次审查仍未通过时自动介入，剥离封存范围扩散项，若无真缺陷直接放行合回，若有真缺陷则启动唯一 1 轮遵循 `@poteto` 工程护栏（测外部真实行为、先红后绿复现、Deslop 零吞错/零假单测/零特判、窄增量文件边界与 `Prove It Works` 物理实证）的**总审锁定核销模式（Locked-Checklist Mode）**，并动态决定由原审查模型按锁定清单复审（`locked_checklist`）或由独立总审模型直接接管闭环复审（`arbiter_takeover`）。
 - **调研、工人与代码审查**：`research = claude_sonnet`；`code_complex = agy_neon`；`code_simple = codex_sol`（`xhigh`）；`review = codex_astra`（`high`，同样强制 `fresh_session = true` 全新零记忆只读会话）。
 
 ### 五大关键可靠性机制
@@ -146,7 +148,7 @@
 
 ## 6. 回归测试与批次边界
 
-从待测仓库或 worktree 根目录运行离线入口。全量运行包含 **121 项**，自动加载 `tests/unit/*.lua`，通过 `loadfile` 检查 `lua/`、`rex/` 和 `tests/` 下的 Lua 文件，并校验全程零真实 Rex 会话泄漏。测试使用临时目录、假程序和桩函数隔离真实的 Rex 会话、模型与网络。
+从待测仓库或 worktree 根目录运行离线入口。全量运行包含 **125 项**，自动加载 `tests/unit/*.lua`，通过 `loadfile` 检查 `lua/`、`rex/` 和 `tests/` 下的 Lua 文件，并校验全程零真实 Rex 会话泄漏。测试使用临时目录、假程序和桩函数隔离真实的 Rex 会话、模型与网络。
 
 ```sh
 rex do "$PWD/tests/run_tests.lua"

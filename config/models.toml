@@ -155,7 +155,7 @@ schema = "schemas/plan.schema.json"
 timeout_seconds = 1200
 
 [roles.plan_review]
-label = "方案与拆解评审"
+label = "独立总审·方案评审"
 profile = "claude_fable"
 fallback = ["claude_opus"]
 access = "read-only"
@@ -163,6 +163,17 @@ mode = "headless"
 fresh_session = true
 instructions = "roles/plan_review.md"
 schema = "schemas/plan_review.schema.json"
+timeout_seconds = 1200
+
+[roles.review_arbiter]
+label = "独立总审·审查仲裁"
+profile = "claude_fable"
+fallback = ["claude_opus"]
+access = "read-only"
+mode = "headless"
+fresh_session = true
+instructions = "roles/review_arbiter.md"
+schema = "schemas/review_arbiter.schema.json"
 timeout_seconds = 1200
 
 [roles.code_complex]

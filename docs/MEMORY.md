@@ -17,7 +17,7 @@
   - `~/.local/bin/wf` -> `/Users/adrian/Documents/oh-my-aiworkflow/bin/wf`（POSIX `readlink` 解软链；无参 `wf` 直接调 `rex do wf_menu cwd="$PWD"`）
 - **当前角色默认模型与红线配置（`config/models.toml` & `roles/*.md`）**：
   - **指挥组（`discuss` / `plan` / `triage` / `summary`）**：默认 **`agy_carbon`**（`gemini-4-carbon-high`），第一备选 **`claude_opus`**（`claude-opus-5-6`, `xhigh`）。
-  - **开工前方案与难度独立评审（`plan_review`）**：默认 **`claude_fable`**（`claude-fable-5-2`, `xhigh`），备选 **`claude_opus`**（`claude-opus-5-6`, `xhigh`），强制 `fresh_session = true` 全新零记忆只读会话 + `require_plan_review = true` 硬门禁。
+  - **独立总审组（`arbiter` = `plan_review` + `review_arbiter` 双任务联动）**：默认 **`claude_fable`**（`claude-fable-5-2`, `xhigh`），备选 **`claude_opus`**（`claude-opus-5-6`, `xhigh`），强制 `fresh_session = true` 全新零记忆只读会话。承担两项职责：① 开工前方案与难度评审（`plan_review`，`require_plan_review = true` 硬门禁）；② 第 3 次代码审查仍未通过时的超轮次防扩散仲裁与第 4 轮**总审锁定核销模式（Locked-Checklist Mode）**重定（`review_arbiter`，遵循 `@poteto` 工程护栏并支持 `arbiter_takeover` 动态接管复审）。
   - **调研 / 写码 / 代码审查**：`research = claude_sonnet`；`code_complex = agy_neon`；`code_simple = codex_sol`（`xhigh`）；`review = codex_astra`（`high`，强制 `fresh_session = true`）。
   - **超额不降级红线**：`auto_fallback_on_quota = false`、`auto_fallback_conductor_quota = false`；任意角色超额绝不静默降级模型或思考强度，立即卡停通知指挥再向用户请示（指挥自身超额直接通知用户）。
   - **Harness Engineering 角色工程护栏（借鉴 `@poteto` / `pstack`）**：
@@ -73,14 +73,14 @@
 
 ### 日常开发与验收
 
-在当前仓库或 worktree 根目录运行 **121 项离线测试**（配合 `rex config check` 静态检查 `bindings: 0, actions: 16, 0 error`，并在结束时强制校验零真实 Rex 会话泄漏）。保持命令使用 `"$PWD"`，确保加载当前 worktree 的代码和测试。在 Rex 的 Lua 环境中使用带归属标记的临时目录、假模型程序和桩函数隔离测试。
+在当前仓库或 worktree 根目录运行 **125 项离线测试**（配合 `rex config check` 静态检查 `bindings: 0, actions: 16, 0 error`，并在结束时强制校验零真实 Rex 会话泄漏）。保持命令使用 `"$PWD"`，确保加载当前 worktree 的代码和测试。在 Rex 的 Lua 环境中使用带归属标记的临时目录、假模型程序和桩函数隔离测试。
 
 ```sh
 rex config check
 rex do "$PWD/tests/run_tests.lua"
 ```
 
-离线入口包含 17 项核心回归（覆盖 TOML、DAG、CR、模型切换/严格不降级/零记忆 CLI 参数、方案难度评审重算、worktree、`wf-wrap`、状态锁合并、看板动态高度比例与 `PR` 评审专行、流式输出、全仓 Lua 语法检查以及角色契约 Deslop/先红后绿/物理实证/防回归棘轮检查），外加自动加载的 `tests/unit/*.lua`（104 项测试，覆盖隔离支架与零建窗泄漏、候选树、审查裁决与原地重试、失败识别/0-token 启动网络瞬断阶梯退避与预算、交付闸门）。
+离线入口包含 17 项核心回归（覆盖 TOML、DAG、CR、模型切换/严格不降级/零记忆 CLI 参数、方案难度评审重算、worktree、`wf-wrap`、状态锁合并、看板动态高度比例与 `PR` 评审专行、流式输出、全仓 Lua 语法检查以及角色契约 Deslop/先红后绿/物理实证/防回归棘轮检查），外加自动加载的 `tests/unit/*.lua`（108 项测试，覆盖隔离支架与零建窗泄漏、候选树、审查裁决与原地重试、独立总审超轮次防扩散仲裁与总审锁定核销模式、失败识别/0-token 启动网络瞬断阶梯退避与预算、交付闸门）。
 
 ### 专用 Rex 服务上的端到端测试
 

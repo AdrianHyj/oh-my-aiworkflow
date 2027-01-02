@@ -896,6 +896,8 @@ local function spawn_wrapped_run(ctx, opts)
         task.status = "reviewing"
       elseif opts.phase == "triage" then
         task.status = "triaging"
+      elseif opts.phase == "review_arbiter" then
+        task.status = "arbitrating"
       else
         task.status = "working"
       end
@@ -1029,11 +1031,80 @@ local function dispatch_code(ctx, task_id, extra_context, override_role, dispatc
   })
 end
 
+local function effective_task_max_rounds(cfg, task)
+  local base_max = (cfg and cfg.settings and tonumber(cfg.settings.max_rounds)) or 3
+  local ov = task and tonumber(task.max_rounds_override) or 0
+  return (ov > base_max) and ov or base_max
+end
+
+local function compute_locked_delta_and_drift(wt_dir, prev_tree, cur_tree, fallback_changed, approved_fixes)
+  local delta = nil
+  if type(wt_dir) == "string" and wt_dir ~= ""
+    and type(prev_tree) == "string" and prev_tree ~= ""
+    and type(cur_tree) == "string" and cur_tree ~= ""
+  then
+    if prev_tree == cur_tree then
+      delta = {}
+    else
+      local r = rex.exec({ "git", "diff-tree", "-r", "--name-only", "--no-commit-id", "-z", prev_tree, cur_tree }, { cwd = wt_dir })
+      if r and r.ok and type(r.stdout) == "string" then
+        delta = {}
+        local raw = r.stdout
+        local pos = 1
+        while pos <= #raw do
+          local z = raw:find("\0", pos, true)
+          if z then
+            local p = raw:sub(pos, z - 1)
+            if p ~= "" then delta[#delta + 1] = p end
+            pos = z + 1
+          else
+            local p = raw:sub(pos)
+            if p ~= "" then delta[#delta + 1] = p end
+            break
+          end
+        end
+      end
+    end
+  end
+  if not delta then
+    delta = util.deepcopy(fallback_changed or {})
+  end
+
+  local allowed = {}
+  for _, af in ipairs(approved_fixes or {}) do
+    for _, tf in ipairs((type(af) == "table" and af.target_files) or {}) do
+      if type(tf) == "string" and tf ~= "" then
+        allowed[#allowed + 1] = tf
+      end
+    end
+  end
+  local drift = {}
+  if #allowed > 0 then
+    for _, f in ipairs(delta) do
+      local is_test_file = util.starts_with(f, "tests/") or f:find("/tests/", 1, true) ~= nil or f:find("test_", 1, true) ~= nil
+      local ok_target = is_test_file
+      if not ok_target then
+        for _, pat in ipairs(allowed) do
+          if f == pat or (util.ends_with(pat, "/") and util.starts_with(f, pat)) or util.starts_with(f, pat .. "/") then
+            ok_target = true
+            break
+          end
+        end
+      end
+      if not ok_target then
+        drift[#drift + 1] = f
+      end
+    end
+  end
+  return delta, drift
+end
+
 local function handle_task_failure(ctx, task_id, kind, reason, sig)
   local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
   local task = st.tasks[task_id]
-  -- max_rounds is the total number of coding rounds per task (e.g. 3 = 1 initial + up to 2 reworks).
-  local max_rounds = (cfg.settings and cfg.settings.max_rounds) or 3
+  -- max_rounds is the total number of coding rounds per task (e.g. 3 = 1 initial + up to 2 reworks,
+  -- extendable once to 4 when `独立总审` authorizes Locked-Checklist convergence).
+  local max_rounds = effective_task_max_rounds(cfg, task)
 
   if sig and sig ~= "" and sig ~= "empty" then
     local thrashed, repeats = verify.record_failure_and_check_thrash(task, sig, cfg)
@@ -1400,8 +1471,13 @@ handle_code_done = function(ctx, run_rec)
   end
   state.save(rdir, st)
 
+  local lc = (type(task.locked_convergence) == "table" and task.locked_convergence.active == true)
+    and task.locked_convergence
+    or nil
+  local use_locked_checklist = (lc ~= nil) and (round >= (tonumber(lc.target_round) or 4))
+
   local review_prompt = string.format(
-    "Review task %s (%s) round %d.\nSpec: `%s`\nTask brief: `%s`\nDiff patch: `%s`\nTest output: `%s`\nTest points: %s\nScope drift outside owns: %s\nOutput strict JSON matching review schema.",
+    "Review task %s (%s) round %d.\nSpec: `%s`\nTask brief: `%s`\nDiff patch: `%s`\nTest output: `%s`\nWorker result report: `%s`\nTest points: %s\nScope drift outside owns: %s\nOutput strict JSON matching review schema.",
     task_id,
     task.title or "",
     round,
@@ -1409,9 +1485,83 @@ handle_code_done = function(ctx, run_rec)
     util.join_path(tdir, "task.md"),
     diff_path,
     test_log,
+    result_path,
     rex.json.encode(task.test_points or {}),
     rex.json.encode(task.scope_drift or {})
   )
+
+  -- Feed prior rejected findings on Round >= 2 so zero-memory reviewers do NOT repeat already-rejected non-defects!
+  if not use_locked_checklist and type(task.rejected_findings) == "table" and #task.rejected_findings > 0 then
+    local rej_lines = {}
+    local start_idx = math.max(1, #task.rejected_findings - 12)
+    for i = start_idx, #task.rejected_findings do
+      local rf = task.rejected_findings[i]
+      if type(rf) == "table" then
+        rej_lines[#rej_lines + 1] = string.format("- [r%s %s] %s", tostring(rf.round or "?"), tostring(rf.finding_id or "-"), util.trim(tostring(rf.reason or "")):sub(1, 220))
+      end
+    end
+    if #rej_lines > 0 then
+      review_prompt = review_prompt .. "\n\nPrior Rejected Findings (already adjudicated out-of-scope or compliant with frozen Spec; do NOT re-raise if code facts did not regress):\n" .. table.concat(rej_lines, "\n")
+    end
+  end
+
+  -- Apply `总审锁定核销模式 (Locked-Checklist Mode)` following `@poteto` Harness Engineering guardrails!
+  local review_profile_override = nil
+  if use_locked_checklist then
+    local delta_files, locked_drift = compute_locked_delta_and_drift(
+      task.worktree_dir,
+      lc.pre_rework_tree,
+      diff_info.tree,
+      diff_info.changed_files,
+      lc.approved_fixes
+    )
+    task.locked_delta_files = delta_files
+    task.locked_target_drift = locked_drift
+    state.save(rdir, st)
+
+    local fix_checklist = {}
+    for _, af in ipairs(lc.approved_fixes or {}) do
+      fix_checklist[#fix_checklist + 1] = string.format(
+        "- [%s] Target files: %s\n  Fix requirement: %s\n  Required external behavior assertion (@poteto contract): %s",
+        tostring(af.finding_id or "-"),
+        rex.json.encode(af.target_files or {}),
+        tostring(af.fix_instruction or ""),
+        tostring(af.behavior_assertion or "")
+      )
+    end
+    local sealed_lines = {}
+    for _, sr in ipairs(lc.sealed_rejects or {}) do
+      sealed_lines[#sealed_lines + 1] = string.format(
+        "- [%s] %s (Sealed reason: %s)",
+        tostring(sr.finding_id or "-"),
+        tostring(sr.issue or ""),
+        tostring(sr.reason or "")
+      )
+    end
+    review_prompt = review_prompt .. "\n\n" .. table.concat({
+      "[LOCKED-CHECKLIST MODE · 总审锁定核销契约 (@poteto Harness Guardrails)]",
+      "Arbiter report: `" .. tostring(lc.arbiter_md_path or "") .. "`",
+      "Narrow delta files modified since Round " .. tostring(lc.source_round or 3) .. ": " .. rex.json.encode(delta_files),
+      "Files modified outside Arbiter target_files (excluding tests/): " .. rex.json.encode(locked_drift),
+      "1. ONLY verify the Approved Fixes checklist below + direct regressions in the narrow delta files above.",
+      "2. STRICTLY enforce @poteto Deslop Iron Rules on the Round " .. tostring(round) .. " patch: flag `major`/`blocker` if the worker mocked out the subject under test, swallowed real exceptions (`except: pass`/empty `catch`/blanket `pcall`), hardcoded test-sample band-aids instead of fixing root causes, left narrative changelog comments/dead code, omitted Red-Then-Green bug reproduction assertions, or omitted `Prove It Works` physical output in `" .. result_path .. "`.",
+      "3. DO NOT re-open or raise `blocker`/`major` findings on untouched code or any item in the Sealed Scope-Creep Blacklist below.",
+      "",
+      "Approved Fixes Checklist (verify 100%):",
+      (#fix_checklist > 0 and table.concat(fix_checklist, "\n") or "- (none)"),
+      "",
+      "Sealed Scope-Creep Blacklist (strictly out-of-scope / forbidden to re-litigate):",
+      (#sealed_lines > 0 and table.concat(sealed_lines, "\n") or "- (none)"),
+    }, "\n")
+
+    if lc.review_mode == "arbiter_takeover" then
+      local arb_prof = agent.resolve_profile(cfg, st, "review_arbiter", task)
+      if arb_prof and arb_prof.name then
+        review_profile_override = arb_prof.name
+      end
+    end
+  end
+
   if spec_notice then
     review_prompt = review_prompt .. string.format(
       "\nWorker NEEDS_SPEC_CHANGE note (from `%s`):\n%s\nEvaluate whether a real spec or scope change is required.",
@@ -1426,7 +1576,7 @@ handle_code_done = function(ctx, run_rec)
   end
 
   -- If conductor is paused on quota AND reviewer uses the same exhausted profile, park cleanly!
-  local rev_prof = agent.resolve_profile(cfg, st, "review", task)
+  local rev_prof = agent.resolve_profile(cfg, st, "review", task, { profile_name = review_profile_override })
   if st.conductor_paused and (not rev_prof or rev_prof.name == st.conductor_profile_locked) then
     task.status = "awaiting_conductor"
     task.awaiting_step = "review"
@@ -1458,6 +1608,7 @@ handle_code_done = function(ctx, run_rec)
     cwd = task.worktree_dir,
     access = "read-only",
     prompt = review_prompt,
+    profile_name = review_profile_override,
     contract_version = start_cv,
   })
 end
@@ -1491,7 +1642,61 @@ local function build_triage_prompt(rdir, st, task, task_id, round)
       worker_notice
     )
   end
+  if task and type(task.locked_convergence) == "table" and task.locked_convergence.active == true and round >= (tonumber(task.locked_convergence.target_round) or 4) then
+    triage_prompt = triage_prompt .. string.format(
+      "\n[LOCKED-CHECKLIST ROUND %d CONVERGENCE]: Arbiter report at `%s` sealed prior scope-creep items. Reject any finding that re-litigates sealed out-of-scope items or proposes secondary defensive enhancements outside `01-spec.md`; only mark `fix` for unfixed Approved Fixes, @poteto Deslop violations (fake mocked tests, swallowed errors, hardcoded test hacks), or genuine regressions.",
+      round,
+      tostring(task.locked_convergence.arbiter_md_path or "")
+    )
+  end
   return triage_prompt, review_path, diff_path, test_log
+end
+
+local function build_review_arbiter_prompt(rdir, st, task, task_id, round)
+  local tdir = state.task_dir(rdir, task_id)
+  local diff_path = util.join_path(tdir, string.format("diff-%d.patch", round))
+  local test_log = util.join_path(tdir, string.format("test-%d.log", round))
+  local review_path = util.join_path(tdir, string.format("review-%d.json", round))
+  local result_path = util.join_path(tdir, string.format("result-%d.md", round))
+
+  local prior_history = {}
+  for r = 1, round - 1 do
+    local pr_rev = util.join_path(tdir, string.format("review-%d.json", r))
+    local pr_tri = util.join_path(tdir, string.format("triage-%d.json", r))
+    if util.file_exists(pr_rev) or util.file_exists(pr_tri) then
+      prior_history[#prior_history + 1] = string.format("round %d: review=`%s`, triage=`%s`", r, pr_rev, pr_tri)
+    end
+  end
+
+  local lines = {
+    string.format(
+      "Conduct zero-memory Anti-Scope-Creep Arbitration (独立总审 · 任务二) for task %s (%s) after %d consecutive reviews failed to converge.",
+      task_id,
+      tostring(task and task.title or ""),
+      round
+    ),
+    string.format("Frozen Spec (check Out of Scope / 非目标 strictly): `%s`", tostring(st.spec_path or "")),
+    string.format("Task brief (`owns` & `test_points`): `%s`", util.join_path(tdir, "task.md")),
+    string.format("Current candidate diff patch: `%s`", diff_path),
+    string.format("Current deterministic test log (PASSED): `%s`", test_log),
+    string.format("Worker result report: `%s`", result_path),
+    string.format("Latest Review JSON to audit (cover EVERY finding_id 1:1): `%s`", review_path),
+    string.format("Prior rejected findings on this task: %s", rex.json.encode((task and task.rejected_findings) or {})),
+  }
+  if #prior_history > 0 then
+    lines[#lines + 1] = "Prior review/triage artifacts:\n- " .. table.concat(prior_history, "\n- ")
+  end
+  local worker_notice = nil
+  if task and task.worker_spec_change_notice and (task.worker_spec_change_round == nil or task.worker_spec_change_round == round) then
+    worker_notice = task.worker_spec_change_notice
+  else
+    worker_notice = verify.read_spec_change_notice(result_path)
+  end
+  if worker_notice then
+    lines[#lines + 1] = string.format("Worker NEEDS_SPEC_CHANGE note (from `%s`):\n%s", result_path, worker_notice)
+  end
+  lines[#lines + 1] = "Audit whether the reviewer's findings are genuine spec/bug/Deslop defects (`must_fix`) or out-of-scope divergence (`scope_creep_reject`), choose the Round " .. tostring(round + 1) .. " review mode (`locked_checklist` vs `arbiter_takeover`), and output strict JSON matching review_arbiter schema."
+  return table.concat(lines, "\n"), review_path, diff_path, test_log
 end
 
 local function handle_review_done(ctx, run_rec, parsed_out)
@@ -1563,6 +1768,41 @@ local function handle_review_done(ctx, run_rec, parsed_out)
       }
     end
     finish_and_merge_task(ctx, task_id)
+    return
+  end
+
+  local base_max_rounds = (cfg.settings and tonumber(cfg.settings.max_rounds)) or 3
+  local should_invoke_arbiter = (cfg.roles and cfg.roles.review_arbiter ~= nil)
+    and (cfg.settings == nil or cfg.settings.enable_review_arbiter ~= false)
+    and (round >= base_max_rounds)
+    and (task ~= nil and not task.arbiter_intervened)
+
+  if should_invoke_arbiter then
+    local arbiter_prompt = build_review_arbiter_prompt(rdir, st, task, task_id, round)
+    task.status = "arbitrating"
+    state.record_event(
+      st,
+      "arbiter_triggered",
+      string.format("%s reached %d review rounds without converging (%d findings); delegating to 独立总审 (review_arbiter)", task_id, round, #(review_data.findings or {})),
+      { task_id = task_id, round = round, findings = #(review_data.findings or {}) }
+    )
+    handoff.append_live_feed(
+      rdir,
+      "arbiter_triggered",
+      string.format("%s round %d still has %d findings -> delegating anti-scope-creep audit to 独立总审 (review_arbiter)", task_id, round, #(review_data.findings or {}))
+    )
+    state.save(rdir, st)
+
+    spawn_wrapped_run(ctx, {
+      task_id = task_id,
+      role = "review_arbiter",
+      phase = "review_arbiter",
+      round = round,
+      cwd = task.worktree_dir,
+      access = "read-only",
+      prompt = arbiter_prompt,
+      contract_version = run_rec.contract_version or (tonumber(task and task.contract_version) or 1),
+    })
     return
   end
 
@@ -1707,6 +1947,200 @@ local function handle_triage_done(ctx, run_rec, parsed_out)
   finish_and_merge_task(ctx, task_id)
 end
 
+local function handle_review_arbiter_done(ctx, run_rec, parsed_out)
+  local cfg, st, rdir = ctx.cfg, ctx.st, ctx.rdir
+  local task_id = run_rec.task_id
+  local task = st.tasks[task_id]
+  local tdir = state.task_dir(rdir, task_id)
+  local round = run_rec.round or (task and task.round) or 3
+
+  if is_stale_contract(task, run_rec.contract_version) then
+    trigger_or_park_reverify(
+      ctx,
+      task_id,
+      string.format("%s review_arbiter result from stale contract v%s discarded (current v%d)", task_id, tostring(run_rec.contract_version or "?"), tonumber(task and task.contract_version) or 1)
+    )
+    return
+  end
+
+  local review_path = util.join_path(tdir, string.format("review-%d.json", round))
+  local review_data, rev_read_err = util.read_json(review_path)
+  if type(review_data) ~= "table" then
+    local terr = "failed to read review file " .. review_path .. ": " .. tostring(rev_read_err or "invalid JSON")
+    if task then
+      task.status = "waiting"
+      task.waiting_phase = "review"
+      task.waiting_role = "review"
+    end
+    state.set_waiting(st, "error", task_id .. " review_arbiter cannot proceed: " .. terr, { "retry", "skip", "abort" }, task_id)
+    state.save(rdir, st)
+    return
+  end
+
+  local arb_input = parsed_out.structured
+  if arb_input == nil then
+    arb_input = parsed_out.text or ""
+  end
+  local arb_data, aerr = verify.parse_review_arbiter(arb_input, review_data)
+  if not arb_data then
+    if (tonumber(run_rec.attempt) or 1) < 2 and run_rec.prompt then
+      state.record_event(st, "transient_retry", string.format("%s review_arbiter returned invalid JSON (%s); auto-retrying attempt 2/2", tostring(task_id), tostring(aerr)))
+      state.save(rdir, st)
+      spawn_wrapped_run(ctx, {
+        task_id = task_id,
+        role = run_rec.role or "review_arbiter",
+        phase = "review_arbiter",
+        round = round,
+        attempt = (tonumber(run_rec.attempt) or 1) + 1,
+        cwd = run_rec.cwd,
+        access = "read-only",
+        prompt = run_rec.prompt,
+        contract_version = run_rec.contract_version or (tonumber(task and task.contract_version) or 1),
+      })
+      return
+    end
+    if task then
+      task.status = "waiting"
+      task.waiting_phase = "review_arbiter"
+      task.waiting_role = run_rec.role or "review_arbiter"
+    end
+    state.set_waiting(st, "error", task_id .. " review_arbiter returned invalid JSON: " .. tostring(aerr), { "retry", "fallback", "skip", "abort" }, task_id)
+    state.save(rdir, st)
+    return
+  end
+
+  local arb_json_path = util.join_path(tdir, string.format("arbiter-%d.json", round))
+  local arb_md_path = util.join_path(tdir, string.format("arbiter-%d.md", round))
+  util.write_json(arb_json_path, arb_data, true, verify.REVIEW_ARBITER_JSON_SHAPE)
+  local prof_obj = cfg.profiles and cfg.profiles[run_rec.profile_name] and util.deepcopy(cfg.profiles[run_rec.profile_name]) or nil
+  if prof_obj then prof_obj.name = run_rec.profile_name end
+  local arb_md = verify.format_review_arbiter_markdown(arb_data, review_data, st, task, round, prof_obj)
+  util.atomic_write(arb_md_path, arb_md)
+
+  local fmap = {}
+  for _, f in ipairs(review_data.findings or {}) do
+    if type(f) == "table" and f.id then fmap[util.trim(f.id)] = f end
+  end
+
+  task.arbiter_intervened = true
+  task.arbiter_round = round
+  task.arbiter_decision = arb_data.decision
+  task.arbiter_review_mode = arb_data.review_mode
+  task.arbiter_report_path = arb_md_path
+  task.arbiter_json_path = arb_json_path
+  if arb_data.ratchet_suggestion and util.trim(arb_data.ratchet_suggestion) ~= "" then
+    task.arbiter_ratchet_suggestion = util.trim(arb_data.ratchet_suggestion)
+  end
+
+  task.rejected_findings = task.rejected_findings or {}
+  local approved_fixes = {}
+  local sealed_rejects = {}
+  local fix_brief_lines = {}
+
+  for _, item in ipairs(arb_data.items or {}) do
+    local orig = fmap[item.finding_id] or {}
+    if item.classification == "scope_creep_reject" then
+      task.rejected_findings[#task.rejected_findings + 1] = {
+        round = round,
+        finding_id = item.finding_id,
+        by = "arbiter",
+        reason = "[独立总审封存扩散] " .. tostring(item.reason),
+      }
+      sealed_rejects[#sealed_rejects + 1] = {
+        finding_id = item.finding_id,
+        severity = orig.severity,
+        location = orig.location,
+        issue = orig.issue,
+        reason = item.reason,
+      }
+    elseif item.classification == "must_fix" then
+      approved_fixes[#approved_fixes + 1] = {
+        finding_id = item.finding_id,
+        severity = orig.severity,
+        location = orig.location,
+        fix_instruction = item.fix_instruction,
+        behavior_assertion = item.behavior_assertion,
+        target_files = util.deepcopy(item.target_files or {}),
+        reason = item.reason,
+      }
+      fix_brief_lines[#fix_brief_lines + 1] = string.format(
+        "- **[%s]**（允许修改范围: `%s`）\n  - 根因修复要求: %s\n  - 外部行为契约断言 (`@poteto` 必测): %s",
+        tostring(item.finding_id),
+        (#(item.target_files or {}) > 0) and table.concat(item.target_files, ", ") or tostring(orig.location or "-"),
+        tostring(item.fix_instruction),
+        tostring(item.behavior_assertion)
+      )
+    end
+  end
+
+  handoff.append_live_feed(
+    rdir,
+    "arbiter_done",
+    string.format(
+      "%s round %d arbiter decision=%s (must_fix=%d, sealed_scope_creep=%d, mode=%s, report=%s)",
+      task_id, round, tostring(arb_data.decision), #approved_fixes, #sealed_rejects, tostring(arb_data.review_mode), arb_md_path
+    )
+  )
+  state.record_event(
+    st,
+    "arbiter_done",
+    string.format("%s arbiter decision=%s (must_fix=%d, sealed=%d, review_mode=%s)", task_id, tostring(arb_data.decision), #approved_fixes, #sealed_rejects, tostring(arb_data.review_mode)),
+    { task_id = task_id, round = round, decision = arb_data.decision, review_mode = arb_data.review_mode }
+  )
+
+  if arb_data.decision == "needs_spec_change" then
+    st.freeze_dispatch = true
+    st.freeze_reason = arb_data.spec_change_reason or (task_id .. " needs spec change (flagged by arbiter)")
+    task.status = "waiting"
+    state.set_waiting(st, "spec_change", st.freeze_reason, { "unfreeze", "abort" }, task_id)
+    state.save(rdir, st)
+    return
+  end
+
+  if arb_data.decision == "pass" then
+    -- 100% of reviewer findings were scope creep / out-of-scope! Merge immediately without wasting Round 4!
+    state.save(rdir, st)
+    finish_and_merge_task(ctx, task_id)
+    return
+  end
+
+  -- `converge_rework`: authorize exactly ONE Locked-Checklist convergence round (`round + 1`, e.g. Round 4)
+  local target_round = round + 1
+  task.max_rounds_override = math.max(tonumber(task.max_rounds_override) or 0, target_round)
+  task.locked_convergence = {
+    active = true,
+    source_round = round,
+    target_round = target_round,
+    pre_rework_tree = task.reviewed_tree,
+    review_mode = arb_data.review_mode,
+    review_mode_reason = arb_data.review_mode_reason,
+    summary = arb_data.summary,
+    ratchet_suggestion = arb_data.ratchet_suggestion,
+    arbiter_md_path = arb_md_path,
+    arbiter_json_path = arb_json_path,
+    approved_fixes = approved_fixes,
+    sealed_rejects = sealed_rejects,
+  }
+  -- Clear prior thrashing signatures when entering the Arbiter-locked surgical round so a reshaped checklist runs cleanly
+  task.error_signatures = {}
+
+  local locked_rework_brief = table.concat({
+    string.format("### 🔒 总审锁定核销模式（Locked-Checklist Mode · 第 %d 轮唯一收敛返工，严格遵循 `@poteto` 工程护栏）", target_round),
+    string.format("独立总审已封存 %d 条范围扩散意见（已无需处理），仅核准以下 **%d 条必修项**（完整仲裁报告：`%s`）：", #sealed_rejects, #approved_fixes, arb_md_path),
+    table.concat(fix_brief_lines, "\n"),
+    "",
+    "**本轮硬性工程纪律（违反任一条将在闭环复审中直接判 `major`/`blocker`）**：",
+    "1. **窄变更外科手术**：仅修改上述核准项指定的 `target_files` 与对应测试文件，**严禁**触碰已封存的扩散项或顺带重构无关代码扩大 diff。",
+    "2. **测外部真实行为 & 先红后绿**：按每条的「外部行为契约断言」补齐真实输入→输出测试（缺陷修复须先红后绿复现），**严禁**把被测核心逻辑 Mock 掉做自嗨假单测。",
+    "3. **修根因 & 零脏代码（Deslop）**：**严禁**用 `except: pass` / 空 `catch` / 无差别 `pcall` 静默吞真错，**严禁**针对测试样本硬编码特判，**严禁**写 PR 流水账注释或留僵尸代码。",
+    string.format("4. **物理行为实证（Prove It Works）**：在 `result-%d.md` 中必须附上关键行为验证的真实运行输出摘要与核心不变式未受损确认。", target_round),
+  }, "\n")
+
+  state.record_event(st, "rework", string.format("%s round %d -> %d locked-checklist convergence rework (%d approved fixes, mode=%s)", task_id, round, target_round, #approved_fixes, tostring(arb_data.review_mode)), { task_id = task_id })
+  state.save(rdir, st)
+  dispatch_code(ctx, task_id, locked_rework_brief, task.code_role)
+end
+
 local function add_unique_warning(st, msg)
   st.warnings = st.warnings or {}
   for _, existing in ipairs(st.warnings) do
@@ -1766,6 +2200,24 @@ local function build_summary_prompt(cfg, rdir, st)
     lines[#lines + 1] = "Push-back mode: auto_push_back_on_complete=true (the orchestrator will automatically push the local demand branch to the local origin repo after archiving this summary; do NOT tell the user to run Accept & Push Branch Back — instead provide origin merge & cleanup instructions)."
   else
     lines[#lines + 1] = "Push-back mode: auto_push_back_on_complete=false (the orchestrator will NOT auto-push; instruct the user to review this summary and run `wf push-back` or `wf` -> `Accept & Push Branch Back…` before merging)."
+  end
+
+  local arb_notes = {}
+  for _, tid in ipairs(st.task_order or {}) do
+    local t = st.tasks and st.tasks[tid]
+    if t and t.arbiter_intervened then
+      arb_notes[#arb_notes + 1] = string.format(
+        "%s (decision=%s, mode=%s, report=`%s`%s)",
+        tid,
+        tostring(t.arbiter_decision or "-"),
+        tostring(t.arbiter_review_mode or "-"),
+        tostring(t.arbiter_report_path or ""),
+        t.arbiter_ratchet_suggestion and (", ratchet=" .. tostring(t.arbiter_ratchet_suggestion)) or ""
+      )
+    end
+  end
+  if #arb_notes > 0 then
+    lines[#lines + 1] = "Arbiter anti-scope-creep interventions (summarize sealed scope-creep items & include Review-to-Lint ratchet suggestions in report): " .. table.concat(arb_notes, "; ")
   end
 
   lines[#lines + 1] = "Include task matrix, verification evidence, ALL rejected review findings with reasons, scope drift, lockfile changes, user-accepted exceptions (if any), and merge recommendations matching the push-back mode above."
@@ -2699,6 +3151,8 @@ local function handle_run_finished(ctx, run_key, meta)
             pt.status = "reviewing"
           elseif run_rec.phase == "triage" then
             pt.status = "triaging"
+          elseif run_rec.phase == "review_arbiter" then
+            pt.status = "arbitrating"
           elseif run_rec.phase == "code" then
             pt.status = "working"
           end
@@ -2828,6 +3282,8 @@ local function handle_run_finished(ctx, run_key, meta)
     handle_review_done(ctx, run_rec, parsed)
   elseif run_rec.phase == "triage" then
     handle_triage_done(ctx, run_rec, parsed)
+  elseif run_rec.phase == "review_arbiter" then
+    handle_review_arbiter_done(ctx, run_rec, parsed)
   elseif run_rec.phase == "summary" then
     handle_summary_done(ctx, run_rec, parsed)
   else
@@ -2979,7 +3435,7 @@ function M.reconcile_once(ctx)
       then
         st.pending_retries[rkey] = nil
         state.save(rdir, st)
-      elseif t and (entry.phase == "review" or entry.phase == "triage") and is_stale_contract(t, entry.contract_version) then
+      elseif t and (entry.phase == "review" or entry.phase == "triage" or entry.phase == "review_arbiter") and is_stale_contract(t, entry.contract_version) then
         st.pending_retries[rkey] = nil
         trigger_or_park_reverify(
           ctx,
@@ -3052,7 +3508,7 @@ function M.reconcile_once(ctx)
   for _, tid in ipairs(st.task_order or {}) do
     local t = st.tasks and st.tasks[tid]
     if t and not active_tids[tid] and not pending_retry_tids[tid] and not (t.escalated_block_id and t.escalated_block_id ~= "") and not t.waiting_human and not t.budget_blocked_run and not t.needs_reverify then
-      if t.status == "verifying" or t.status == "merging" or t.status == "reviewing" or t.status == "triaging" then
+      if t.status == "verifying" or t.status == "merging" or t.status == "reviewing" or t.status == "triaging" or t.status == "arbitrating" then
         if not can_resume_task_now(st, cfg, t) then
           t.status = "waiting"
           t.needs_reverify = true
@@ -3063,10 +3519,26 @@ function M.reconcile_once(ctx)
         else
           local rnd = math.max(1, tonumber(t.round) or 1)
           local rev_path = util.join_path(state.task_dir(rdir, tid), string.format("review-%d.json", rnd))
-          local can_resume_triage_direct = (t.status == "triaging")
-            and (type(util.read_json(rev_path)) == "table")
-            and (not is_stale_contract(t, t.verified_contract_version))
-          if can_resume_triage_direct then
+          local has_valid_rev = (type(util.read_json(rev_path)) == "table") and (not is_stale_contract(t, t.verified_contract_version))
+          local can_resume_arbiter_direct = (t.status == "arbitrating") and has_valid_rev
+          local can_resume_triage_direct = (t.status == "triaging") and has_valid_rev
+          if can_resume_arbiter_direct then
+            local aprompt = build_review_arbiter_prompt(rdir, st, t, tid, rnd)
+            local acv = tonumber(t.verified_contract_version or t.contract_version) or 1
+            t.status = "arbitrating"
+            state.record_event(st, "arbiter_resumed", string.format("resuming review_arbiter in-place for %s (round %d)", tid, rnd), { task_id = tid })
+            state.save(rdir, st)
+            spawn_wrapped_run(ctx, {
+              task_id = tid,
+              role = "review_arbiter",
+              phase = "review_arbiter",
+              round = rnd,
+              cwd = t.worktree_dir,
+              access = "read-only",
+              prompt = aprompt,
+              contract_version = acv,
+            })
+          elseif can_resume_triage_direct then
             local tprompt, rpath = build_triage_prompt(rdir, st, t, tid, rnd)
             local tcv = tonumber(t.verified_contract_version or t.contract_version) or 1
             if st.conductor_paused then
@@ -3234,7 +3706,7 @@ function M.reconcile_once(ctx)
             )
             resume_opts._resuming_budget_blocked = true
             spawn_wrapped_run(ctx, resume_opts)
-          elseif (bphase == "review" or bphase == "triage") and is_stale_contract(t, resume_opts.contract_version) then
+          elseif (bphase == "review" or bphase == "triage" or bphase == "review_arbiter") and is_stale_contract(t, resume_opts.contract_version) then
             trigger_or_park_reverify(
               ctx,
               tid,
@@ -3777,6 +4249,7 @@ M.handle_code_done = handle_code_done
 M.finish_and_merge_task = finish_and_merge_task
 M.handle_review_done = handle_review_done
 M.handle_triage_done = handle_triage_done
+M.handle_review_arbiter_done = handle_review_arbiter_done
 M.handle_summary_done = handle_summary_done
 M.handle_run_finished = handle_run_finished
 

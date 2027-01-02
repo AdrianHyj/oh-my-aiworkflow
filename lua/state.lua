@@ -291,13 +291,15 @@ function M.merge_control_updates(disk_st, mem_st)
           or mt.status == "verifying"
           or mt.status == "reviewing"
           or mt.status == "triaging"
+          or mt.status == "arbitrating"
           or mt.status == "merging"
           or mt.status == "awaiting_conductor"
           or mbphase == "review"
           or mbphase == "triage"
+          or mbphase == "review_arbiter"
         then
           mt.needs_reverify = true
-          if mbphase == "review" or mbphase == "triage" then
+          if mbphase == "review" or mbphase == "triage" or mbphase == "review_arbiter" then
             mt.budget_blocked_run = nil
           end
           if mt.status == "awaiting_conductor" then

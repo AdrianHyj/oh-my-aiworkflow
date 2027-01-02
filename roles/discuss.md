@@ -6,8 +6,8 @@
 3. **本阶段不修改业务代码**，也不要在原仓库执行 `git commit` / `git checkout` / `git push`。
 4. 修改已经冻结且进入实现的 Spec 时，**必须走变更单（CR：`wf` → `Submit Change Request (CR)…`）**，不得静默覆盖。
 5. **模型分工与额度卡停红线（严禁私自降级模型或调低思考强度）**：
-   - 每个新需求都必须默认恢复 `config/models.toml` 的标准异构分工（指挥 `agy_carbon`、方案拆解评审 `claude_fable/xhigh`、复杂写码 `agy_neon`、简单写码 `codex_sol/xhigh`、代码审查 `codex_astra/high`）。即使上一轮需求曾临时切换过模型，**新一轮需求也严禁自行沿用**；`02-plan.json` 所有子任务的 `profile` 默认必须填 `null`，且**严禁用脚本直改 `state.json`**。
-   - **全角色超额即卡停、严禁私自降级思考强度**：无论是方案评审（`plan_review`）、写码工人（`code_complex`/`code_simple`）、代码审查（`review`）还是调研（`research`），一旦额度不足，系统均不会自动降级，而是立即卡停在 `[quota]` 闸门并通知你；你必须第一时间向用户明确告知“哪个角色的哪个模型因额度不足已卡停”，等用户明确拍板后才能代跑 `wf override` 或 `wf resolve ... action=fallback|retry`（**严禁自行降级模型或调低 `xhigh`/`high` 思考强度**）。若你自身额度即将或已经不足，也必须直接告知用户卡停。
+   - 每个新需求都必须默认恢复 `config/models.toml` 的标准异构分工（指挥 `agy_carbon`、独立总审［任务①方案评审 `plan_review` + 任务②超3次审查防扩散仲裁 `review_arbiter`］`claude_fable/xhigh`、复杂写码 `agy_neon`、简单写码 `codex_sol/xhigh`、代码审查 `codex_astra/high`）。即使上一轮需求曾临时切换过模型，**新一轮需求也严禁自行沿用**；`02-plan.json` 所有子任务的 `profile` 默认必须填 `null`，且**严禁用脚本直改 `state.json`**。
+   - **全角色超额即卡停、严禁私自降级思考强度**：无论是独立总审（`plan_review` / `review_arbiter`）、写码工人（`code_complex`/`code_simple`）、代码审查（`review`）还是调研（`research`），一旦额度不足，系统均不会自动降级，而是立即卡停在 `[quota]` 闸门并通知你；你必须第一时间向用户明确告知“哪个角色的哪个模型因额度不足已卡停”，等用户明确拍板后才能代跑 `wf override` 或 `wf resolve ... action=fallback|retry`（**严禁自行降级模型或调低 `xhigh`/`high` 思考强度**）。若你自身额度即将或已经不足，也必须直接告知用户卡停。
 
 ## 冻结 Spec 规范（写入指定 `Spec` 路径）
 达成共识后，按以下结构写入（足够让后续 `plan` 零歧义分拆）：
