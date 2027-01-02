@@ -242,9 +242,9 @@ return function(H)
     assert_eq(fb_rec.profile_name, "claude_opus", "triage switched to claude_opus")
   end)
 
-  -- 3. 0-token startup network blip (AGY loadCodeAssist: EOF) backs off across 3s -> 8s -> 15s
-  --    without tripping stalled watchdog, burning coding rounds, wasting invocation budget, or inflating busy_seconds
-  test("resilience: 0-token startup network blip (loadCodeAssist: EOF) backs off across 3s/8s/15s without burning rounds, invocations, or busy_seconds", function()
+  -- 3. 0-token startup network blip (AGY loadCodeAssist: EOF) backs off across stepped tiers (default 15..480s)
+  --    and even when exhausting all tiers halts at error gate without burning rounds, invocations, thrashing, or busy_seconds
+  test("resilience: 0-token startup network blip (loadCodeAssist: EOF) backs off across stepped tiers without burning rounds, invocations, or busy_seconds", function()
     local agy_eof_log = table.concat({
       'error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
       '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"Eligibility check failed: Post \\"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\\": EOF","duration_seconds":0.12,"num_turns":0,"usage":{"total_tokens":0},"finished_reason":"error"}}',
@@ -260,9 +260,14 @@ return function(H)
     }, "\n")
     assert_eq((agent.check_transient_network_error("agy", mid_turn_log)), false, "mid-turn error after tool execution is not 0-token startup blip")
 
+    -- Verify default models.toml configures the full 7-tier backoff schedule "15,30,45,60,120,240,480"
+    local config = require("config")
+    local def_cfg = assert(config.load_models(H.REPO_ROOT))
+    assert_eq(def_cfg.settings.transient_network_backoff_seconds, "15,30,45,60,120,240,480", "default 7-tier backoff schedule in models.toml")
+
     local tmp = H.tmpdir("wf-net-backoff")
     local fx = make_fixture(tmp, "netbackoff", {
-      transient_network_backoff_seconds = "3,8,15",
+      transient_network_backoff_seconds = "15,30",
       max_total_invocations = 5,
     })
     local spawned = stub_daemon_io()
@@ -284,50 +289,70 @@ return function(H)
     assert_eq(ctx.st.tasks.T1.round, 1, "round=1")
     assert_eq(ctx.st.total_invocations, 1, "invocations=1")
 
-    -- At t=1000, CLI immediately exits 1 with 0-token loadCodeAssist: EOF
-    local rkey1, rec1 = next(ctx.st.active_runs)
+    -- At t=1000, CLI immediately exits 1 with 0-token loadCodeAssist: EOF -> tier 1 (15s)
+    local _, rec1 = next(ctx.st.active_runs)
     util.mkdir_p(util.dirname(rec1.log_path))
     assert_true(util.atomic_write(rec1.log_path, agy_eof_log))
     assert_true(util.write_json(rec1.meta_path, { status = "error", exit_code = 1, started_at = 1000, ended_at = 1000 }, true))
 
     daemon.reconcile_once(ctx)
-    assert_eq(#spawned, 1, "must NOT retry at 0ms during 3s backoff window")
+    assert_eq(#spawned, 1, "must NOT retry at 0ms during 15s backoff window")
     assert_eq(ctx.st.waiting_human, false, "must NOT drop into error or stalled gate during backoff")
     assert_eq(ctx.st.total_invocations, 0, "0-token startup failure refunded from invocation budget")
     assert_eq(ctx.st.tasks.T1.round, 1, "coding round preserved at 1")
 
-    -- At t=1002 (still 1s before 3s backoff expires): nothing spawned, 0 busy_seconds, no stalled gate
-    now_t = 1002
+    -- At t=1014 (still 1s before 15s backoff expires): nothing spawned, 0 busy_seconds, no stalled gate
+    now_t = 1014
     daemon.reconcile_once(ctx)
-    assert_eq(#spawned, 1, "still waiting out 3s backoff at t=1002")
-    assert_eq(ctx.st.waiting_human, false, "watchdog respects pending backoff at t=1002")
+    assert_eq(#spawned, 1, "still waiting out 15s backoff at t=1014")
+    assert_eq(ctx.st.waiting_human, false, "watchdog respects pending backoff at t=1014")
     assert_eq(tonumber(ctx.st.busy_seconds) or 0, 0, "idle backoff wait does not inflate busy_seconds")
 
-    -- At t=1003 (3s elapsed): backoff retry 1/3 fires automatically at same round=1!
-    now_t = 1003
+    -- At t=1015 (15s elapsed): backoff retry 1/2 fires automatically at same round=1!
+    now_t = 1015
     daemon.reconcile_once(ctx)
-    assert_eq(#spawned, 2, "backoff retry 1/3 dispatched at t=1003")
+    assert_eq(#spawned, 2, "backoff retry 1/2 dispatched at t=1015")
     assert_eq(ctx.st.tasks.T1.round, 1, "still round 1 on backoff retry")
     assert_eq(ctx.st.total_invocations, 1, "invocations=1 on live retry")
 
-    -- Second EOF at t=1003 -> schedules 8s backoff (retry 2/3 at t=1011)
-    local rkey2, rec2 = next(ctx.st.active_runs)
+    -- Second EOF at t=1015 -> schedules tier 2 (30s -> retry 2/2 at t=1045)
+    local _, rec2 = next(ctx.st.active_runs)
     assert_eq(rec2.net_retry, 1, "net_retry=1 tracked on run_rec")
     util.mkdir_p(util.dirname(rec2.log_path))
     assert_true(util.atomic_write(rec2.log_path, agy_eof_log))
-    assert_true(util.write_json(rec2.meta_path, { status = "error", exit_code = 1, started_at = 1003, ended_at = 1003 }, true))
+    assert_true(util.write_json(rec2.meta_path, { status = "error", exit_code = 1, started_at = 1015, ended_at = 1015 }, true))
 
     daemon.reconcile_once(ctx)
-    assert_eq(#spawned, 2, "waiting 8s before retry 2/3")
-    now_t = 1010
+    assert_eq(#spawned, 2, "waiting 30s before retry 2/2")
+    now_t = 1044
     daemon.reconcile_once(ctx)
-    assert_eq(#spawned, 2, "not yet due at t=1010")
-    now_t = 1011
+    assert_eq(#spawned, 2, "not yet due at t=1044")
+    now_t = 1045
     daemon.reconcile_once(ctx)
-    assert_eq(#spawned, 3, "backoff retry 2/3 dispatched at t=1011")
+    assert_eq(#spawned, 3, "backoff retry 2/2 dispatched at t=1045")
     local _, rec3 = next(ctx.st.active_runs)
     assert_eq(rec3.net_retry, 2, "net_retry=2 tracked on run_rec")
     assert_eq(ctx.st.tasks.T1.round, 1, "coding round still 1 after 2 startup blips")
     assert_eq(ctx.st.total_invocations, 1, "only 1 net invocation counted")
+
+    -- Third EOF at t=1045 exhausts all backoff tiers:
+    -- MUST halt at `error` gate (NEVER burn round 1->2, NEVER trip thrashing or max_rounds, refund invocation),
+    -- and `action=retry` must resume at the EXACT SAME round=1!
+    util.mkdir_p(util.dirname(rec3.log_path))
+    assert_true(util.atomic_write(rec3.log_path, agy_eof_log))
+    assert_true(util.write_json(rec3.meta_path, { status = "error", exit_code = 1, started_at = 1045, ended_at = 1045 }, true))
+    daemon.reconcile_once(ctx)
+
+    assert_eq(ctx.st.waiting_human, true, "exhausted backoff halts cleanly")
+    assert_eq(ctx.st.waiting_kind, "error", "halts at error gate, NOT thrashing or max_rounds")
+    assert_eq(ctx.st.tasks.T1.round, 1, "round preserved at 1 even after exhausting backoff")
+    assert_eq(ctx.st.total_invocations, 0, "final 0-token attempt also refunded")
+    assert_eq(#(ctx.st.tasks.T1.error_signatures or {}), 0, "0-token network blip never pollutes thrashing error_signatures")
+
+    run_main_in_process(fx.iso_repo, { cmd = "resolve", run_dir = fx.rdir, action = "retry", task_id = "T1" })
+    now_t = 1050
+    daemon.reconcile_once(ctx)
+    assert_eq(#spawned, 4, "manual retry after network recovery dispatches coding")
+    assert_eq(ctx.st.tasks.T1.round, 1, "resumed coding is STILL round 1 (zero rounds lost to network outage)")
   end)
 end
