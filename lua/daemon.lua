@@ -49,7 +49,7 @@ end
 local function parse_backoff_schedule(cfg)
   local raw = cfg and cfg.settings and cfg.settings.transient_network_backoff_seconds
   if raw == nil then
-    return { 3, 8, 15 }
+    return { 15, 30, 45, 60, 120, 240, 480 }
   end
   local out = {}
   if type(raw) == "table" then
@@ -67,7 +67,7 @@ local function parse_backoff_schedule(cfg)
   elseif type(raw) == "number" and raw >= 0 then
     return { raw }
   end
-  return { 3, 8, 15 }
+  return { 15, 30, 45, 60, 120, 240, 480 }
 end
 
 -- Compute total duration of the union of closed intervals { {s1, e1}, {s2, e2}, ... }.
@@ -2667,58 +2667,98 @@ local function handle_run_finished(ctx, run_key, meta)
     local is_net_blip, net_pat = agent.check_transient_network_error(run_rec.tool, raw_log)
     local backoff_delays = parse_backoff_schedule(cfg)
     local cur_net_retry = tonumber(run_rec.net_retry) or 0
-    if not interrupted and not timed_out and is_net_blip and run_rec.prompt and cur_net_retry < #backoff_delays then
-      local next_net = cur_net_retry + 1
-      local delay_sec = math.max(0, tonumber(backoff_delays[next_net]) or 3)
-      local retry_at = now_epoch(ctx) + delay_sec
+    if not interrupted and not timed_out and is_net_blip then
       st.total_invocations = math.max(0, (tonumber(st.total_invocations) or 1) - 1)
-      st.pending_retries = type(st.pending_retries) == "table" and st.pending_retries or {}
-      local rkey = tostring(run_rec.task_id or "RUN") .. ":" .. tostring(run_rec.phase or run_rec.role)
-      st.pending_retries[rkey] = {
-        retry_key = rkey,
-        task_id = run_rec.task_id,
-        role = run_rec.role,
-        phase = run_rec.phase,
-        round = run_rec.round,
-        attempt = tonumber(run_rec.attempt) or 1,
-        net_retry = next_net,
-        max_net_retries = #backoff_delays,
-        delay_seconds = delay_sec,
-        retry_at = retry_at,
-        cwd = run_rec.cwd,
-        access = run_rec.access,
-        prompt = run_rec.prompt,
-        extra_add_dirs = run_rec.extra_add_dirs,
-        contract_version = run_rec.contract_version,
-        reason = tostring(net_pat),
-      }
-      if run_rec.task_id and st.tasks[run_rec.task_id] then
-        local pt = st.tasks[run_rec.task_id]
-        if run_rec.phase == "review" then
-          pt.status = "reviewing"
-        elseif run_rec.phase == "triage" then
-          pt.status = "triaging"
-        elseif run_rec.phase == "code" then
-          pt.status = "working"
+      if run_rec.prompt and cur_net_retry < #backoff_delays then
+        local next_net = cur_net_retry + 1
+        local delay_sec = math.max(0, tonumber(backoff_delays[next_net]) or 15)
+        local retry_at = now_epoch(ctx) + delay_sec
+        st.pending_retries = type(st.pending_retries) == "table" and st.pending_retries or {}
+        local rkey = tostring(run_rec.task_id or "RUN") .. ":" .. tostring(run_rec.phase or run_rec.role)
+        st.pending_retries[rkey] = {
+          retry_key = rkey,
+          task_id = run_rec.task_id,
+          role = run_rec.role,
+          phase = run_rec.phase,
+          round = run_rec.round,
+          attempt = tonumber(run_rec.attempt) or 1,
+          net_retry = next_net,
+          max_net_retries = #backoff_delays,
+          delay_seconds = delay_sec,
+          retry_at = retry_at,
+          cwd = run_rec.cwd,
+          access = run_rec.access,
+          prompt = run_rec.prompt,
+          extra_add_dirs = run_rec.extra_add_dirs,
+          contract_version = run_rec.contract_version,
+          reason = tostring(net_pat),
+        }
+        if run_rec.task_id and st.tasks[run_rec.task_id] then
+          local pt = st.tasks[run_rec.task_id]
+          if run_rec.phase == "review" then
+            pt.status = "reviewing"
+          elseif run_rec.phase == "triage" then
+            pt.status = "triaging"
+          elseif run_rec.phase == "code" then
+            pt.status = "working"
+          end
         end
+        local bmsg = string.format(
+          "%s (%s) hit startup network blip (%s); backing off %ds before retry %d/%d",
+          tostring(run_rec.role),
+          tostring(run_rec.task_id or "RUN"),
+          tostring(net_pat),
+          delay_sec,
+          next_net,
+          #backoff_delays
+        )
+        state.record_event(st, "transient_backoff", bmsg, {
+          task_id = run_rec.task_id,
+          phase = run_rec.phase,
+          net_retry = next_net,
+          delay_seconds = delay_sec,
+        })
+        handoff.append_live_feed(rdir, "transient_backoff", bmsg)
+        state.save(rdir, st)
+        return
       end
-      local bmsg = string.format(
-        "%s (%s) hit startup network blip (%s); backing off %ds before retry %d/%d",
+
+      -- Exhausted all backoff tiers on a 0-token startup network handshake failure:
+      -- NEVER enter `handle_task_failure` (which would burn a coding round, record a `thrashing`
+      -- signature, or falsely trip `max_rounds`). Halt cleanly at `[error]` preserving `task.round`!
+      local nmsg = string.format(
+        "%s startup network unreachable after %d backoff retries (%s, exit=%d, log=%s)",
         tostring(run_rec.role),
-        tostring(run_rec.task_id or "RUN"),
+        cur_net_retry,
         tostring(net_pat),
-        delay_sec,
-        next_net,
-        #backoff_delays
+        exit_code,
+        tostring(run_rec.log_path)
       )
-      state.record_event(st, "transient_backoff", bmsg, {
-        task_id = run_rec.task_id,
-        phase = run_rec.phase,
-        net_retry = next_net,
-        delay_seconds = delay_sec,
-      })
-      handoff.append_live_feed(rdir, "transient_backoff", bmsg)
-      state.save(rdir, st)
+      if run_rec.phase == "summary" then
+        st.summary_path = nil
+        st.stage = "summary"
+        local smsg = "汇总报告生成失败(网络不可达): " .. nmsg
+        state.set_waiting(st, "summary_failed", smsg, { "retry", "accept", "abort" }, nil)
+        handoff.append_live_feed(rdir, "summary_failed", smsg)
+        save_existing_state(ctx, {
+          before_write = function(merged_st, disk_cur)
+            if disk_cur.stage == "aborted" or disk_cur.stage == "done" or disk_cur.pushed_back == true then
+              return false, "terminal state"
+            end
+            return true, nil, merged_st
+          end,
+        })
+      else
+        if run_rec.task_id and st.tasks[run_rec.task_id] then
+          local et = st.tasks[run_rec.task_id]
+          et.status = "waiting"
+          et.waiting_phase = run_rec.phase
+          et.waiting_role = run_rec.role
+        end
+        state.set_waiting(st, "error", nmsg, { "retry", "escalate", "skip", "abort" }, run_rec.task_id)
+        handoff.append_live_feed(rdir, "network_halt", nmsg)
+        state.save(rdir, st)
+      end
       return
     end
 

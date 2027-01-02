@@ -33,7 +33,7 @@ agy_min_quota_pct = 1
 # Reconcile interval in seconds inside wf_daemon
 reconcile_interval_seconds = 2
 # Stepped backoff delays (seconds) for 0-token startup network/TLS blips (e.g. agy loadCodeAssist: EOF)
-transient_network_backoff_seconds = "3,8,15"
+transient_network_backoff_seconds = "15,30,45,60,120,240,480"
 # NEVER silently downgrade/switch ANY role's model or thinking effort on quota exhaustion!
 # All roles (`plan_review`, `code_*`, `review`, `research`, `conductor`) halt immediately on quota,
 # notify the Conductor (or notify the user directly when Conductor itself hits quota), and wait for human decision.
