@@ -3,7 +3,7 @@
 你负责在所有任务通过检验并合回需求分支后，生成面向人类验收的最终 Markdown 汇总报告。**不要修改任何业务代码。**
 
 ## 数据来源
-完整阅读 `state.json`（重点核对 `tasks.*.run_history`、`rejected_findings`、`scope_drift`、`lockfiles_changed`、`changes`、`warnings`、`acceptance`、`delivery_acceptances`）、`spec.md`、各任务 `result-*.md`、`review-*.json` / `triage-*.json` 以及（如存在）`acceptance-test.log`。
+完整阅读 `state.json`（重点核对 `tasks.*.run_history`、`rejected_findings`、`arbiter_intervened`、`arbiter_report_path`、`arbiter_ratchet_suggestion`、`scope_drift`、`lockfiles_changed`、`changes`、`warnings`、`acceptance`、`delivery_acceptances`）、`spec.md`、各任务 `result-*.md`、`review-*.json` / `triage-*.json` / `arbiter-*.md`（如有）以及（如存在）`acceptance-test.log`。
 
 ## 报告结构（Markdown）
 1. **需求概述与变更范围**：关联 `spec.md`、CR 变更单（如有）、需求分支名、clone 路径与 commit 列表；若为部分交付（存在跳过任务），在开头明确标明已完成数与跳过任务清单。

@@ -154,6 +154,17 @@ local VALID_TRIAGE_ACTIONS = {
   needs_spec_change = true,
 }
 
+local VALID_ARBITER_CLASSIFICATIONS = {
+  must_fix = true,
+  scope_creep_reject = true,
+  needs_spec_change = true,
+}
+
+local VALID_ARBITER_REVIEW_MODES = {
+  locked_checklist = true,
+  arbiter_takeover = true,
+}
+
 M.REVIEW_JSON_SHAPE = {
   arrays = { "findings" },
 }
@@ -161,6 +172,11 @@ M.REVIEW_JSON_SHAPE = {
 M.TRIAGE_JSON_SHAPE = {
   arrays = { "items" },
   nullable = { "spec_change_reason" },
+}
+
+M.REVIEW_ARBITER_JSON_SHAPE = {
+  arrays = { "items", "target_files" },
+  nullable = { "spec_change_reason", "ratchet_suggestion", "fix_instruction", "behavior_assertion" },
 }
 
 local function is_json_array(t)
@@ -542,6 +558,250 @@ function M.format_plan_review_markdown(review_data, cfg, st, prof)
       lines[#lines + 1] = "  - **建议**: " .. tostring(f.suggestion or "")
     end
   end
+  lines[#lines + 1] = ""
+  return table.concat(lines, "\n")
+end
+
+-- Parse structured Anti-Scope-Creep Review Arbiter (`review_arbiter`, Task 2 of `独立总审`) output:
+--   - Validates 1:1 coverage over `review_data.findings` (no missing/duplicate/unknown finding_id).
+--   - Enforces `@poteto` Harness Engineering fields (`fix_instruction` + `behavior_assertion`) on every `must_fix`.
+--   - Deterministically recomputes `decision`: `needs_spec_change` > `converge_rework` (any `must_fix`) > `pass` (all `scope_creep_reject`).
+function M.parse_review_arbiter(raw, review_data)
+  if type(review_data) ~= "table" or not is_json_array(review_data.findings) then
+    return nil, "missing or invalid review_data for review_arbiter validation"
+  end
+
+  local expected_ids = {}
+  local expected_order = {}
+  local finding_by_id = {}
+  for i, f in ipairs(review_data.findings) do
+    if type(f) ~= "table" or not is_nonempty_string(f.id) then
+      return nil, string.format("review_data findings[%d] missing valid id", i)
+    end
+    local fid = util.trim(f.id)
+    if expected_ids[fid] then
+      return nil, "review_data contains duplicate finding id: " .. fid
+    end
+    expected_ids[fid] = true
+    expected_order[#expected_order + 1] = fid
+    finding_by_id[fid] = f
+  end
+  if #expected_order == 0 then
+    return nil, "review_data has no findings to arbitrate"
+  end
+
+  local data, err
+  if type(raw) == "table" then
+    data = util.deepcopy(raw)
+  elseif type(raw) == "string" then
+    data, err = util.extract_json(raw)
+  else
+    return nil, "invalid review_arbiter JSON: expected string or table"
+  end
+  if type(data) ~= "table" then
+    return nil, "invalid review_arbiter JSON: " .. tostring(err or "decoded value is not an object")
+  end
+
+  if data.decision ~= "pass" and data.decision ~= "converge_rework" and data.decision ~= "needs_spec_change" then
+    return nil, "review_arbiter decision must be pass, converge_rework, or needs_spec_change"
+  end
+  if not is_nonempty_string(data.summary) then
+    return nil, "review_arbiter summary must be a non-empty string"
+  end
+  if type(data.review_mode) ~= "string" or not VALID_ARBITER_REVIEW_MODES[data.review_mode] then
+    return nil, "review_arbiter review_mode must be locked_checklist or arbiter_takeover"
+  end
+  if not is_nonempty_string(data.review_mode_reason) then
+    return nil, "review_arbiter review_mode_reason must be a non-empty string"
+  end
+  if data.spec_change_reason ~= nil and type(data.spec_change_reason) ~= "string" then
+    return nil, "review_arbiter spec_change_reason must be string or null"
+  end
+  if data.ratchet_suggestion ~= nil and type(data.ratchet_suggestion) ~= "string" then
+    return nil, "review_arbiter ratchet_suggestion must be string or null"
+  end
+  if not is_json_array(data.items) or #data.items == 0 then
+    return nil, "review_arbiter items must be a non-empty array"
+  end
+
+  local seen_ids = {}
+  local has_spec, has_fix = false, false
+  local spec_reasons = {}
+
+  for i, item in ipairs(data.items) do
+    if type(item) ~= "table" then
+      return nil, string.format("review_arbiter items[%d] must be an object", i)
+    end
+    if not is_nonempty_string(item.finding_id) then
+      return nil, string.format("review_arbiter items[%d].finding_id must be a non-empty string", i)
+    end
+    local fid = util.trim(item.finding_id)
+    if not expected_ids[fid] then
+      return nil, string.format("review_arbiter items[%d] references unknown finding_id: %s", i, fid)
+    end
+    if seen_ids[fid] then
+      return nil, string.format("review_arbiter items contains duplicate finding_id: %s", fid)
+    end
+    seen_ids[fid] = true
+    item.finding_id = fid
+
+    if type(item.classification) ~= "string" or not VALID_ARBITER_CLASSIFICATIONS[item.classification] then
+      return nil, string.format("review_arbiter items[%d].classification invalid: %s", i, tostring(item.classification))
+    end
+    if not is_nonempty_string(item.reason) then
+      return nil, string.format("review_arbiter items[%d].reason must be a non-empty string", i)
+    end
+    if item.target_files == nil then
+      item.target_files = {}
+    elseif not is_json_array(item.target_files) then
+      return nil, string.format("review_arbiter items[%d].target_files must be an array", i)
+    else
+      local cleaned_tf = {}
+      for j, tf in ipairs(item.target_files) do
+        if type(tf) ~= "string" then
+          return nil, string.format("review_arbiter items[%d].target_files[%d] must be string", i, j)
+        end
+        local tr = util.trim(tf)
+        if tr ~= "" then cleaned_tf[#cleaned_tf + 1] = tr end
+      end
+      item.target_files = cleaned_tf
+    end
+
+    if item.classification == "must_fix" then
+      has_fix = true
+      if not is_nonempty_string(item.fix_instruction) then
+        return nil, string.format("review_arbiter items[%d] (must_fix %s) requires non-empty fix_instruction", i, fid)
+      end
+      if not is_nonempty_string(item.behavior_assertion) then
+        return nil, string.format("review_arbiter items[%d] (must_fix %s) requires non-empty behavior_assertion", i, fid)
+      end
+      if #item.target_files == 0 then
+        local orig = finding_by_id[fid]
+        local loc_file = orig and type(orig.location) == "string" and orig.location:match("^([^:%s;，；]+)") or nil
+        if loc_file and loc_file ~= "" then
+          item.target_files = { loc_file }
+        end
+      end
+    elseif item.classification == "needs_spec_change" then
+      has_spec = true
+      spec_reasons[#spec_reasons + 1] = util.trim(item.reason)
+      item.fix_instruction = nil
+      item.behavior_assertion = nil
+    else
+      item.fix_instruction = nil
+      item.behavior_assertion = nil
+      item.target_files = {}
+    end
+  end
+
+  local missing = {}
+  for _, fid in ipairs(expected_order) do
+    if not seen_ids[fid] then missing[#missing + 1] = fid end
+  end
+  if #missing > 0 then
+    return nil, "review_arbiter missing finding_id(s): " .. table.concat(missing, ", ")
+  end
+
+  -- Deterministic decision recomputation
+  if has_spec then
+    data.decision = "needs_spec_change"
+    if not is_nonempty_string(data.spec_change_reason) then
+      data.spec_change_reason = table.concat(spec_reasons, "; ")
+    end
+  elseif has_fix then
+    data.decision = "converge_rework"
+    data.spec_change_reason = nil
+  else
+    data.decision = "pass"
+    data.spec_change_reason = nil
+  end
+
+  return data
+end
+
+function M.format_review_arbiter_markdown(arb_data, review_data, st, task, round, prof)
+  local tid = tostring(task and task.id or "-")
+  local decision_label
+  if arb_data.decision == "pass" then
+    decision_label = "✓ 直接放行合回（裁定本轮审查意见均属范围扩散/非阻塞项，测试与冻结规格已达标）"
+  elseif arb_data.decision == "needs_spec_change" then
+    decision_label = "⏸ 冻结请示（存在产品规格矛盾，需人类拍板）"
+  else
+    decision_label = "🔒 启动第 " .. tostring((tonumber(round) or 3) + 1) .. " 轮「总审锁定核销模式（Locked-Checklist Mode）」"
+  end
+
+  local arb_desc = prof
+    and string.format("%s (%s/%s%s · 全新零记忆独立总审)", tostring(prof.name), tostring(prof.tool), tostring(prof.model), prof.effort and ("/" .. tostring(prof.effort)) or "")
+    or "review_arbiter (全新零记忆独立总审)"
+  local mode_desc = (arb_data.review_mode == "arbiter_takeover")
+    and "独立总审直接接管复审 (`arbiter_takeover`：由总审模型零记忆执行闭环核销)"
+    or "原审查模型按锁定清单复审 (`locked_checklist`：禁开放式找茬，仅核销锁定项与 Deslop 红线)"
+
+  local fmap = {}
+  for _, f in ipairs((review_data and review_data.findings) or {}) do
+    if type(f) == "table" and f.id then fmap[util.trim(f.id)] = f end
+  end
+
+  local must_fixes = {}
+  local sealed = {}
+  local spec_items = {}
+  for _, it in ipairs(arb_data.items or {}) do
+    if it.classification == "must_fix" then
+      must_fixes[#must_fixes + 1] = it
+    elseif it.classification == "needs_spec_change" then
+      spec_items[#spec_items + 1] = it
+    else
+      sealed[#sealed + 1] = it
+    end
+  end
+
+  local lines = {
+    string.format("# %s / %s (Round %s) — 独立总审防扩散仲裁与收敛方案报告", tostring(st and st.work or "Workflow"), tid, tostring(round or 3)),
+    "",
+    "- **仲裁结论**: " .. decision_label,
+    "- **独立总审模型**: " .. arb_desc,
+    "- **下一轮复审模式**: " .. mode_desc .. "（理由：" .. tostring(arb_data.review_mode_reason or "-") .. "）",
+    string.format("- **条目切分**: 核准必修 `must_fix` **%d** 项 ｜ 封存范围扩散 `scope_creep_reject` **%d** 项 ｜ 规格变更 **%d** 项", #must_fixes, #sealed, #spec_items),
+    "",
+    "## 1. 仲裁综述",
+    "",
+    tostring(arb_data.summary or "(无摘要)"),
+    "",
+    "## 2. 锁定返工核销清单（Approved Fixes · 遵循 `@poteto` 外部行为与根因护栏）",
+    "",
+  }
+
+  if #must_fixes == 0 then
+    lines[#lines + 1] = "- 无需要返工的真实缺陷。"
+  else
+    for _, it in ipairs(must_fixes) do
+      local orig = fmap[it.finding_id] or {}
+      local tfiles = (#(it.target_files or {}) > 0) and table.concat(it.target_files, ", ") or tostring(orig.location or "-")
+      lines[#lines + 1] = string.format("- **[%s]**（原级别 `%s`，允许修改范围：`%s`）：%s", it.finding_id, tostring(orig.severity or "-"), tfiles, tostring(it.reason or ""))
+      lines[#lines + 1] = "  - **最小根因修复指令**: " .. tostring(it.fix_instruction or "")
+      lines[#lines + 1] = "  - **外部行为契约断言 (Prove It Works)**: " .. tostring(it.behavior_assertion or "")
+    end
+  end
+
+  lines[#lines + 1] = ""
+  lines[#lines + 1] = "## 3. 已封存范围扩散与禁提黑名单（Sealed Scope-Creep Blacklist）"
+  lines[#lines + 1] = ""
+  if #sealed == 0 then
+    lines[#lines + 1] = "- 无被封存的范围扩散项。"
+  else
+    for _, it in ipairs(sealed) do
+      local orig = fmap[it.finding_id] or {}
+      lines[#lines + 1] = string.format("- **[%s]**（原报 `%s` · `%s`）：%s", it.finding_id, tostring(orig.severity or "-"), tostring(orig.location or "-"), tostring(it.reason or ""))
+    end
+  end
+
+  if is_nonempty_string(arb_data.ratchet_suggestion) then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "## 4. 可固化防回归棘轮建议（Review-to-Lint Ratchet · ≤10 行确定性护栏）"
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = util.trim(arb_data.ratchet_suggestion)
+  end
+
   lines[#lines + 1] = ""
   return table.concat(lines, "\n")
 end

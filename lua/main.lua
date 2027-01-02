@@ -134,6 +134,19 @@ local function sync_plan_into_state(rdir, st, plan_path)
       entry.waiting_kind = old.waiting_kind
       entry.waiting_reason = old.waiting_reason
       entry.waiting_options = old.waiting_options
+      entry.waiting_phase = old.waiting_phase
+      entry.waiting_role = old.waiting_role
+      entry.arbiter_intervened = old.arbiter_intervened
+      entry.arbiter_round = old.arbiter_round
+      entry.arbiter_decision = old.arbiter_decision
+      entry.arbiter_review_mode = old.arbiter_review_mode
+      entry.arbiter_report_path = old.arbiter_report_path
+      entry.arbiter_json_path = old.arbiter_json_path
+      entry.arbiter_ratchet_suggestion = old.arbiter_ratchet_suggestion
+      entry.max_rounds_override = old.max_rounds_override
+      entry.locked_convergence = old.locked_convergence
+      entry.locked_delta_files = old.locked_delta_files
+      entry.locked_target_drift = old.locked_target_drift
       entry.awaiting_step = old.awaiting_step
       entry.awaiting_round = old.awaiting_round
       entry.awaiting_prompt = old.awaiting_prompt
@@ -165,16 +178,18 @@ local function sync_plan_into_state(rdir, st, plan_path)
           old.status == "verifying"
           or old.status == "reviewing"
           or old.status == "triaging"
+          or old.status == "arbitrating"
           or old.status == "merging"
           or old.status == "awaiting_conductor"
           or bphase == "review"
           or bphase == "triage"
+          or bphase == "review_arbiter"
           or (type(old.reviewed_tree) == "string" and old.reviewed_tree ~= "")
           or old.needs_reverify == true
         )
         if post_code then
           entry.needs_reverify = true
-          if bphase == "review" or bphase == "triage" then
+          if bphase == "review" or bphase == "triage" or bphase == "review_arbiter" then
             entry.budget_blocked_run = nil
           end
           if old.status == "awaiting_conductor" then
@@ -1297,7 +1312,8 @@ elseif cmd == "override" then
   local st = must(state.load(rdir))
   local role = must(args.role, "missing role")
   local profile = must(args.profile, "missing profile")
-  if role ~= "conductor" and not cfg.roles[role] then error("unknown role: " .. role, 0) end
+  local is_arbiter = agent.is_arbiter_switch(role) and args.single_role ~= true
+  if role ~= "conductor" and not is_arbiter and not cfg.roles[role] then error("unknown role: " .. role, 0) end
   if not cfg.profiles[profile] then error("unknown profile: " .. profile, 0) end
 
   local is_conductor = handoff.is_conductor_switch(role, args.single_role == true)
@@ -1325,6 +1341,11 @@ elseif cmd == "override" then
     for _, crole in ipairs(handoff.CONDUCTOR_ROLES) do
       st.overrides[crole] = profile
     end
+  elseif is_arbiter then
+    -- Cascade across BOTH `独立总审` responsibilities (Task 1: plan_review + Task 2: review_arbiter)!
+    for _, arole in ipairs(agent.ARBITER_ROLES) do
+      st.overrides[arole] = profile
+    end
   else
     st.overrides[role] = profile
   end
@@ -1351,7 +1372,9 @@ elseif cmd == "override" then
     "override",
     is_conductor
       and string.format("conductor handover (%s -> %s) across discuss/plan/triage/summary", tostring(old_conductor_profile), profile)
-      or string.format("role %s -> %s", role, profile),
+      or (is_arbiter
+        and string.format("arbiter (独立总审) -> %s across plan_review/review_arbiter", profile)
+        or string.format("role %s -> %s", role, profile)),
     { preempted = preempted_runs }
   )
 
@@ -1665,6 +1688,22 @@ elseif cmd == "resolve" then
         end
         state.clear_waiting(st, task_id)
         state.record_event(st, "fallback", task_id .. " triage switched to " .. prof)
+      elseif t.waiting_phase == "review_arbiter" or t.waiting_role == "review_arbiter" then
+        st.overrides.review_arbiter = prof
+        t.waiting_phase = nil
+        t.waiting_role = nil
+        t.budget_blocked_run = nil
+        local rnd = math.max(1, tonumber(t.round) or 1)
+        local rev_path = util.join_path(state.task_dir(rdir, task_id), string.format("review-%d.json", rnd))
+        if t.needs_reverify == true then
+          t.status = "waiting"
+        elseif type(util.read_json(rev_path)) == "table" then
+          t.status = "arbitrating"
+        else
+          t.status = "verifying"
+        end
+        state.clear_waiting(st, task_id)
+        state.record_event(st, "fallback", task_id .. " review_arbiter switched to " .. prof)
       else
         t.override = prof
         t.waiting_phase = nil
@@ -1896,6 +1935,18 @@ elseif cmd == "resolve" then
         end
         state.clear_waiting(st, task_id)
         state.record_event(st, "retry", "retrying triage for " .. task_id)
+      elseif t.waiting_phase == "review_arbiter" or t.waiting_role == "review_arbiter" then
+        t.waiting_phase = nil
+        t.waiting_role = nil
+        local rnd = math.max(1, tonumber(t.round) or 1)
+        local rev_path = util.join_path(state.task_dir(rdir, task_id), string.format("review-%d.json", rnd))
+        if type(util.read_json(rev_path)) == "table" then
+          t.status = "arbitrating"
+        else
+          t.status = "verifying"
+        end
+        state.clear_waiting(st, task_id)
+        state.record_event(st, "retry", "retrying review_arbiter for " .. task_id)
       else
         t.waiting_phase = nil
         t.waiting_role = nil

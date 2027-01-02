@@ -215,6 +215,12 @@ function M.compose_prompt(cfg, role, body)
   return body
 end
 
+M.ARBITER_ROLES = { "plan_review", "review_arbiter" }
+
+function M.is_arbiter_switch(role)
+  return role == "arbiter"
+end
+
 -- Build exact argv for headless invocation (verified against claude 2.1.358, codex 0.180.0, agy 1.6.5)
 function M.build_headless_cmd(cfg, profile, role, opts)
   -- opts: cwd, add_dirs, prompt, session_id, schema_path, output_file, timeout_seconds, access, fresh_session
@@ -224,12 +230,14 @@ function M.build_headless_cmd(cfg, profile, role, opts)
   local add_dirs = opts.add_dirs or {}
   local prompt = opts.prompt or ""
   local argv = { bin }
-  -- Hard zero-memory isolation for independent review roles (`plan_review`, `review`):
-  -- EVEN IF the reviewer uses the exact same model/provider as the interactive Conductor,
+  -- Hard zero-memory isolation for independent review & arbiter roles (`plan_review`, `review_arbiter`, `review`):
+  -- EVEN IF the reviewer/arbiter uses the exact same model/provider as the interactive Conductor,
   -- NEVER inherit or persist a shared session ID / conversation memory!
   local force_fresh = (opts.fresh_session == true)
     or (role_cfg.fresh_session == true)
     or (role == "plan_review")
+    or (role == "review_arbiter")
+    or (role == "arbiter")
     or (role == "review")
   local session_id = (not force_fresh) and opts.session_id or nil
 

@@ -133,7 +133,7 @@ end
 
 local function is_active_status(s)
   return s == "dispatched" or s == "working" or s == "verifying"
-    or s == "reviewing" or s == "triaging" or s == "merging"
+    or s == "reviewing" or s == "triaging" or s == "arbitrating" or s == "merging"
     or s == "blocked" or s == "conflict" or s == "waiting"
     or s == "awaiting_conductor"
 end
